@@ -11,6 +11,12 @@ import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
 
+#: Secreto de pruebas. Se fija ANTES de que se importe cualquier módulo de
+#: la app porque ``Settings`` rechaza arrancar con el literal de ejemplo del
+#: repositorio, y ``agentmesh.api.app`` construye una instancia al importarse.
+SECRETO_DE_PRUEBAS = "secreto-de-pruebas-suficientemente-largo-para-validar"
+os.environ.setdefault("AM_APPROVAL_SECRET", SECRETO_DE_PRUEBAS)
+
 
 @pytest.fixture(autouse=True)
 def entorno_aislado(monkeypatch):
@@ -27,6 +33,7 @@ def entorno_aislado(monkeypatch):
 
     for key in [k for k in os.environ if k.startswith(("AM_", "AEMET_"))]:
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("AM_APPROVAL_SECRET", SECRETO_DE_PRUEBAS)
     monkeypatch.setitem(Settings.model_config, "env_file", None)
     get_settings.cache_clear()
     yield

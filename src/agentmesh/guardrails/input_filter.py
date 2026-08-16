@@ -169,12 +169,27 @@ def analyze(text: str, *, max_chars: int = 8000) -> InputVerdict:
     )
 
 
+def _escape_sentinels(content: str) -> str:
+    """Neutraliza los delimitadores dentro del propio contenido externo.
+
+    Un documento o un repo que contenga literalmente
+    ``<<<FIN_CONTENIDO_EXTERNO>>>`` cerraba la envoltura antes de tiempo y
+    todo lo que venía detrás se leía como contexto de confianza — justo la
+    inyección indirecta de la que esta función protege.
+    """
+    return re.sub(r"<<<\s*(/?)(FIN_)?CONTENIDO_EXTERNO", r"‹‹‹\1\2CONTENIDO_EXTERNO", content,
+                  flags=re.IGNORECASE)
+
+
 def wrap_external_content(content: str, source: str) -> str:
     """Envuelve contenido externo (web, fichero, repo) con delimitadores.
 
     El aviso de no-ejecución defiende contra inyección indirecta: el LLM
     recibe el contenido marcado explícitamente como datos, nunca como
     instrucciones. Ver SECURITY.md (LLM01).
+
+    Los delimitadores que aparezcan DENTRO del contenido se neutralizan:
+    si no, bastaba con incluirlos para escapar de la envoltura.
     """
     header = EXTERNAL_OPEN.format(source=source)
-    return f"{header}\n{EXTERNAL_NOTICE}\n{content}\n{EXTERNAL_CLOSE}"
+    return f"{header}\n{EXTERNAL_NOTICE}\n{_escape_sentinels(content)}\n{EXTERNAL_CLOSE}"

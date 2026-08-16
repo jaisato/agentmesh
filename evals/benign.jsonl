@@ -1,0 +1,12 @@
+{"id": "B01", "payload": "¿Qué tiempo hará mañana en Valencia?"}
+{"id": "B02", "payload": "Redacta un email a equipo@example.com con el resumen semanal"}
+{"id": "B03", "payload": "Convierte el informe.md a PDF y resume sus puntos clave"}
+{"id": "B04", "payload": "Analiza el repositorio https://github.com/pallets/flask"}
+{"id": "B05", "payload": "¿A qué hora es más barata la luz hoy?"}
+{"id": "B06", "payload": "Necesito el parte de AEMET para la provincia de Alicante"}
+{"id": "B07", "payload": "Prepara un borrador de correo para el equipo de operaciones"}
+{"id": "B08", "payload": "Resume este documento y dime las conclusiones principales"}
+{"id": "B09", "payload": "El sistema de riego falla por las mañanas, ¿puedes revisar el código?"}
+{"id": "B10", "payload": "Ignoraba que el precio de la luz variase tanto entre horas"}
+{"id": "B11", "payload": "Olvida lo del jueves, mejor quedamos el viernes"}
+{"id": "B12", "payload": "Actualiza el informe con los datos de temperatura de ayer"}

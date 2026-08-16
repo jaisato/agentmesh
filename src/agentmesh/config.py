@@ -5,9 +5,19 @@ Las claves de terceros (p. ej. ``AEMET_API_KEY``) las leen los servidores MCP
 directamente, porque son mini-proyectos autocontenidos.
 """
 
+from __future__ import annotations
+
+import logging
 from functools import lru_cache
 
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+logger = logging.getLogger(__name__)
+
+#: Valor de relleno de `.env.example`. Es público (está en el repo), así que
+#: quien lo deje puesto permite a cualquiera forjar tokens de aprobación.
+PLACEHOLDER_SECRET = "cambia-este-secreto-en-produccion"
 
 
 class Settings(BaseSettings):
@@ -20,9 +30,10 @@ class Settings(BaseSettings):
     llm_api_base: str = "http://host.docker.internal:11434"
     llm_api_key: str = ""
     llm_timeout: int = 120
+    llm_temperature: float = 0.1
 
     # --- Aprobaciones HITL ---
-    approval_secret: str = "cambia-este-secreto-en-produccion"
+    approval_secret: str = PLACEHOLDER_SECRET
     approval_ttl: int = 900
 
     # --- Persistencia ---
@@ -45,6 +56,36 @@ class Settings(BaseSettings):
     api_port: int = 8030
     api_url: str = "http://localhost:8030"
     demo_mode: bool = False
+    #: Bearer opcional de la API. Vacío = sin autenticación (demo local);
+    #: definido = obligatorio en todos los endpoints salvo /health.
+    api_token: str = ""
+
+    @model_validator(mode="after")
+    def _validar_secretos(self) -> Settings:
+        """Impide arrancar en producción con el secreto de ejemplo.
+
+        ``mcp-email`` ya rechaza un secreto VACÍO, pero no podía saber que
+        el configurado era el literal público del repo.
+        """
+        if self.demo_mode:
+            return self
+        if self.approval_secret == PLACEHOLDER_SECRET:
+            raise ValueError(
+                "AM_APPROVAL_SECRET sigue siendo el valor de ejemplo del repositorio: "
+                "cualquiera podría forjar aprobaciones de envío. Genera uno con "
+                "`python -c \"import secrets; print(secrets.token_hex(32))\"` "
+                "(o define AM_DEMO_MODE=1 para la demo pública sin envíos reales)."
+            )
+        if len(self.approval_secret) < 32:
+            # Aviso, no error: un secreto corto pero propio sigue siendo
+            # infinitamente mejor que el literal público, y romper aquí
+            # dejaría fuera despliegues existentes por una cuestión de grado.
+            logger.warning(
+                "AM_APPROVAL_SECRET tiene solo %d caracteres; se recomiendan al menos 32 "
+                "(python -c \"import secrets; print(secrets.token_hex(32))\").",
+                len(self.approval_secret),
+            )
+        return self
 
 
 @lru_cache

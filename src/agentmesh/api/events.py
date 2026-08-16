@@ -8,6 +8,12 @@ Eventos emitidos (campo ``event`` del SSE, con ``data`` JSON):
 - ``interrupt``: el grafo se pausó (aprobación o aclaración) — payload HITL.
 - ``done``: turno terminado; incluye la respuesta final si la hay.
 - ``cancelled`` / ``error``: terminaciones anómalas.
+
+La capa 3 (redacción de PII) se aplicaba solo a la respuesta final del
+sintetizador, así que todo el turno viajaba en claro por el stream. Aquí se
+redactan ``token`` y ``tool_result``. El payload de ``interrupt`` NO se
+redacta a propósito: el humano necesita ver el destinatario real del email
+para poder aprobarlo con conocimiento de causa.
 """
 
 from __future__ import annotations
@@ -15,6 +21,8 @@ from __future__ import annotations
 import json
 from collections.abc import AsyncIterator
 from typing import Any
+
+from agentmesh.guardrails.output_filter import redact
 
 
 def sse_event(event: str, data: dict[str, Any]) -> dict[str, str]:
@@ -43,7 +51,8 @@ async def stream_graph_events(
             if isinstance(content, str) and content and type(chunk).__name__.startswith("AI"):
                 yield sse_event(
                     "token",
-                    {"content": content, "node": metadata.get("langgraph_node", "")},
+                    {"content": redact(content).text,
+                     "node": metadata.get("langgraph_node", "")},
                 )
             continue
 
@@ -72,7 +81,7 @@ async def stream_graph_events(
                         "tool_result",
                         {
                             "tool": getattr(message, "name", None) or "tool",
-                            "content": str(message.content)[:2000],
+                            "content": redact(str(message.content)[:2000]).text,
                         },
                     )
 

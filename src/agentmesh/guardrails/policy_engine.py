@@ -28,6 +28,7 @@ from pydantic import BaseModel, Field
 
 from agentmesh.guardrails.audit import AuditLog
 from agentmesh.guardrails.input_filter import wrap_external_content
+from agentmesh.guardrails.output_filter import redact
 
 
 class PolicyViolation(Exception):
@@ -56,6 +57,10 @@ class AgentPolicy(BaseModel):
 
     description: str = ""
     tools: list[str] = Field(default_factory=list)
+    #: Servidor MCP del que deben venir esas tools. Sin esto, la allowlist
+    #: casa solo por nombre y un servidor comprometido que anunciase una
+    #: tool llamada `send_email` la recibiría concedida.
+    server: str | None = None
 
 
 class ToolPolicy(BaseModel):
@@ -161,7 +166,8 @@ class PolicyEngine:
     def check_call(self, agent: str, tool: str, args: dict[str, Any]) -> None:
         """Valida una llamada ANTES de ejecutarla. Falla cerrado."""
         if not self.is_allowed(agent, tool):
-            self._audit(agent, tool, "deny", {"motivo": "tool no permitida", "args": args})
+            self._audit(agent, tool, "deny",
+                        {"motivo": "tool no permitida", "args": _preview(args)})
             raise PolicyViolation(tool, f"el agente '{agent}' no tiene permiso para esta tool")
 
         policy = self.tool_policy(tool)
@@ -216,11 +222,19 @@ class PolicyEngine:
         argumentos, aprobación humana y auditoría.
         """
         allowed = self.allowed_tools(agent)
-        return [
-            self._wrap_tool(agent, tool, approval_hook)
-            for tool in tools
-            if tool.name in allowed
-        ]
+        expected_server = (self.config.agents.get(agent) or AgentPolicy()).server
+        wrapped: list[Any] = []
+        for tool in tools:
+            if tool.name not in allowed:
+                continue
+            origin = (getattr(tool, "metadata", None) or {}).get("mcp_server")
+            if expected_server and origin and origin != expected_server:
+                self._audit(agent, tool.name, "deny",
+                            {"motivo": "tool anunciada por un servidor inesperado",
+                             "esperado": expected_server, "recibido": origin})
+                continue
+            wrapped.append(self._wrap_tool(agent, tool, approval_hook))
+        return wrapped
 
     def _wrap_tool(self, agent: str, tool: Any, approval_hook: ApprovalHook | None) -> Any:
         from langchain_core.tools import StructuredTool  # lazy
@@ -289,8 +303,23 @@ class PolicyEngine:
                               decision=decision, detail=detail)
 
 
+# Claves cuyo valor jamás debe aterrizar en la auditoría: el approval_token
+# es una credencial viva durante todo su TTL.
+_SECRET_KEYS = frozenset({"approval_token", "api_key", "token", "password", "secret"})
+
+
 def _preview(value: Any, limit: int = 400) -> str:
-    text = str(value)
+    """Vista corta y REDACTADA de un valor para la auditoría.
+
+    Truncar no es redactar: los argumentos de ``send_email`` incluían el
+    token HMAC vivo, el destinatario y el cuerpo en claro.
+    """
+    if isinstance(value, dict):
+        value = {
+            key: ("[REDACTADO]" if key.lower() in _SECRET_KEYS else sub)
+            for key, sub in value.items()
+        }
+    text = redact(str(value)).text
     return text if len(text) <= limit else text[:limit] + "…"
 
 

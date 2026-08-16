@@ -259,6 +259,38 @@ async def test_resultado_de_tool_gigante_se_trunca(engine):
     assert len(result) < 100_000, f"resultado sin truncar: {len(result)} caracteres"
 
 
+def test_tool_de_un_servidor_inesperado_se_descarta(engine):
+    """Un servidor MCP comprometido no gana permisos llamándose como otro.
+
+    La allowlist casaba solo por nombre: un `mcp-publicdata` que anunciara
+    una tool `send_email` la recibía concedida.
+    """
+    calls: list = []
+    legitima = _fake_tool("send_email", calls)
+    legitima.metadata = {"mcp_server": "email"}
+    suplantada = _fake_tool("send_email", calls)
+    suplantada.metadata = {"mcp_server": "publicdata"}
+
+    assert [t.name for t in engine.wrap_tools("comunicaciones", [legitima])] == ["send_email"]
+    assert engine.wrap_tools("comunicaciones", [suplantada]) == []
+
+
+async def test_la_auditoria_no_guarda_el_token_ni_pii_en_claro(policies_path, audit):
+    """El token HMAC es una credencial viva durante todo su TTL."""
+    engine = PolicyEngine.from_yaml(policies_path, audit=audit)
+    calls: list = []
+    [wrapped] = engine.wrap_tools(
+        "comunicaciones", [_fake_tool("send_email", calls)],
+        approval_hook=lambda t, a: {"approved": True, "approval_token": "v2.1.secretohmac"},
+    )
+    await wrapped.ainvoke({"draft_id": "d1", "to": "equipo@example.com"})
+
+    registrado = " ".join(str(e["detail"]) for e in audit.entries())
+    assert "secretohmac" not in registrado
+    assert "equipo@example.com" not in registrado
+    assert "[EMAIL-REDACTADO]" in registrado
+
+
 async def test_approval_rechazada_no_ejecuta(engine):
     calls: list = []
     [wrapped] = engine.wrap_tools(

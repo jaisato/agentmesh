@@ -16,6 +16,7 @@ Los tests importan estas funciones directamente (no levantan servidor).
 from __future__ import annotations
 
 import os
+import re
 from datetime import date as date_cls
 from typing import Any
 
@@ -28,6 +29,9 @@ REE_PRICES = "https://apidatos.ree.es/es/datos/mercados/precios-mercados-tiempo-
 AEMET_WARNINGS = "https://opendata.aemet.es/opendata/api/avisos_cap/ultimoelaborado/area/{area}"
 
 TIMEOUT = httpx.Timeout(15.0)
+
+# Códigos de área de AEMET: 'esp' o el código numérico de la provincia.
+AEMET_AREA = re.compile(r"[A-Za-z]{2,4}|\d{2}")
 
 mcp = FastMCP(
     "publicdata",
@@ -180,6 +184,11 @@ async def get_aemet_warnings(area: str = "esp") -> dict[str, Any]:
     Sin clave devuelve un mensaje claro con instrucciones. Con clave hace
     la primera llamada del flujo OpenData (que devuelve la URL de datos).
     """
+    # `area` se interpola en el PATH de la URL: sin validar permitía salirse
+    # de la ruta prevista y colar query params por delante del api_key, que
+    # viaja a la ruta resultante.
+    if not AEMET_AREA.fullmatch(area or ""):
+        return {"error": f"área inválida: '{area}' (usa un código como 'esp' o '61')"}
     api_key = os.getenv("AEMET_API_KEY", "").strip()
     if not api_key:
         return {

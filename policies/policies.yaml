@@ -12,12 +12,17 @@ defaults:
   max_tool_calls: 12
   # Tamaño máximo de cualquier argumento de tool (caracteres)
   max_arg_chars: 20000
+  # Tamaño máximo del resultado de una tool que entra al contexto del LLM
+  max_result_chars: 20000
+  # Presupuesto de tokens aproximados por turno
+  max_tokens: 120000
 
 # Qué tools puede invocar cada agente. Todo lo NO listado se deniega
 # (fail-closed): el LLM ni siquiera ve las tools de otros agentes.
 agents:
   datos:
     description: "Datos públicos: meteo (Open-Meteo), precio de la luz (REE), avisos AEMET."
+    server: publicdata
     tools:
       - geocode_city
       - get_weather_forecast
@@ -25,20 +30,24 @@ agents:
       - get_aemet_warnings
   documentos:
     description: "Conversión y extracción de texto de documentos (pandoc)."
+    server: docs
     tools:
       - convert_document
       - extract_text
       - summarize_stub
   comunicaciones:
     description: "Borradores y envío de email con aprobación humana obligatoria."
+    server: email
     tools:
       - draft_email
       - send_email
       - list_drafts
   codigo:
     description: "Clonado acotado y análisis estático de repositorios."
+    server: code
     tools:
       - clone_repo
+      - delete_repo
       - run_static_analysis
       - propose_fixes
 
@@ -72,6 +81,9 @@ tools:
     wrap_output_as_external: true
   run_static_analysis:
     # Código de terceros = contenido no confiable
+    wrap_output_as_external: true
+  propose_fixes:
+    # Devuelve fragmentos del repo analizado: mismo trato de no confiable
     wrap_output_as_external: true
   get_weather_forecast:
     # Documental: dominios salientes que usa el servidor MCP publicdata

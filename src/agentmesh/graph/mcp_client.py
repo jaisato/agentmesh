@@ -51,8 +51,18 @@ async def load_mcp_tools_by_agent(settings: Settings) -> dict[str, list[Any]]:
     for server, agent in SERVER_TO_AGENT.items():
         try:
             tools = await client.get_tools(server_name=server)
-            tools_by_agent[agent].extend(tools)
-            logger.info("MCP %s: %d tools para agente %s", server, len(tools), agent)
         except Exception as exc:  # noqa: BLE001 — un server caído no tumba la app
             logger.warning("MCP %s no disponible: %s", server, exc)
+            continue
+        # Cada tool queda marcada con el servidor del que viene: el policy
+        # engine casa la allowlist contra (servidor, tool). Si no, un
+        # servidor comprometido que anunciara una tool llamada `send_email`
+        # la recibiría concedida por el simple hecho de llamarse así.
+        for tool in tools:
+            try:
+                tool.metadata = {**(getattr(tool, "metadata", None) or {}), "mcp_server": server}
+            except (AttributeError, ValueError):  # pragma: no cover — tool inmutable
+                logger.debug("no se pudo marcar el origen de la tool %s", tool.name)
+        tools_by_agent[agent].extend(tools)
+        logger.info("MCP %s: %d tools para agente %s", server, len(tools), agent)
     return tools_by_agent

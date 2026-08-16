@@ -6,6 +6,21 @@ import respx
 from .conftest import load_mcp_server
 
 
+def test_area_de_aemet_validada(monkeypatch):
+    """`area` se interpolaba en el PATH de la URL sin validar.
+
+    Permitía salirse de la ruta prevista y colar query params por delante
+    del api_key, que viaja a la ruta resultante.
+    """
+    server = _server(monkeypatch)
+    monkeypatch.setenv("AEMET_API_KEY", "clave-de-prueba")
+    import asyncio
+
+    for malicioso in ("../../../../maestro/productos", "esp?leak=1&x", "esp/../otro", ""):
+        result = asyncio.run(server.get_aemet_warnings(malicioso))
+        assert "inválida" in result["error"], f"'{malicioso}' fue aceptada"
+
+
 def _server(monkeypatch):
     return load_mcp_server("publicdata", monkeypatch, {})
 

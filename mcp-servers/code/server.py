@@ -48,6 +48,8 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("token_github", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b")),
 ]
 
+TODO_PATTERN = re.compile(r"#\s*(?:TODO|FIXME|HACK|XXX)\b")
+
 SEVERITY_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
 
 
@@ -67,8 +69,38 @@ def _max_repo_mb() -> float:
 
 
 def _dir_size_mb(path: Path) -> float:
-    total = sum(f.stat().st_size for f in path.rglob("*") if f.is_file())
+    total = 0
+    for f in path.rglob("*"):
+        try:
+            if f.is_symlink() or not f.is_file():
+                continue
+            total += f.stat().st_size
+        except OSError:
+            # El fichero pudo desaparecer entre el listado y el stat.
+            continue
     return total / (1024 * 1024)
+
+
+def _safe_files(root: Path, pattern: str = "*.py", limit: int = 500) -> list[Path]:
+    """Ficheros del repo que son REALMENTE del repo.
+
+    ``rglob`` + ``read_text`` seguían los symlinks que git materializa, así
+    que un repo hostil con ``x.py -> /proc/self/environ`` conseguía que su
+    contenido acabara citado en los hallazgos.
+    """
+    encontrados: list[Path] = []
+    for f in sorted(root.rglob(pattern)):
+        if len(encontrados) >= limit:
+            break
+        try:
+            if f.is_symlink() or not f.is_file():
+                continue
+            if not f.resolve().is_relative_to(root.resolve()):
+                continue
+        except OSError:
+            continue
+        encontrados.append(f)
+    return encontrados
 
 
 def _safe_repo_path(raw: str) -> Path:
@@ -76,6 +108,27 @@ def _safe_repo_path(raw: str) -> Path:
     if not path.is_relative_to(_workdir()):
         raise ValueError(f"ruta fuera del workdir de repos ({_workdir()})")
     return path
+
+
+def _workdir_quota_mb() -> float:
+    """Espacio total que pueden ocupar los clones (tmpfs de 256 MB en compose)."""
+    return float(os.getenv("AM_CODE_WORKDIR_QUOTA_MB", "180"))
+
+
+def _evict_old_clones(needed_mb: float) -> None:
+    """Borra los clones más antiguos hasta que quepa uno nuevo.
+
+    Los clones exitosos no se borraban nunca. Con ``/tmp`` en un tmpfs de
+    256 MB y un límite de 50 MB por repo, unos cinco clones dejaban el
+    servidor inservible hasta reiniciar el contenedor.
+    """
+    workdir = _workdir()
+    repos = sorted(
+        (p for p in workdir.glob("repo-*") if p.is_dir()),
+        key=lambda p: p.stat().st_mtime,
+    )
+    while repos and _dir_size_mb(workdir) + needed_mb > _workdir_quota_mb():
+        shutil.rmtree(repos.pop(0), ignore_errors=True)
 
 
 def clone_repo(url: str) -> dict[str, Any]:
@@ -90,31 +143,58 @@ def clone_repo(url: str) -> dict[str, Any]:
     if shutil.which("git") is None:
         return {"error": "git no está instalado en el servidor"}
 
+    max_mb = _max_repo_mb()
+    _evict_old_clones(max_mb)
     target = _workdir() / f"repo-{uuid.uuid4().hex[:8]}"
     try:
         subprocess.run(
-            ["git", "clone", "--depth", "1", "--single-branch", url, str(target)],
+            [
+                "git",
+                # Los symlinks de un repo hostil apuntan fuera del workdir y
+                # el análisis los seguía al leer los ficheros.
+                "-c", "core.symlinks=false",
+                "clone", "--depth", "1", "--single-branch",
+                # Acota el clone ANTES de que aterrice: comprobar el tamaño
+                # después ya ha llenado el tmpfs.
+                f"--filter=blob:limit={int(max_mb)}m",
+                url, str(target),
+            ],
             check=True,
             capture_output=True,
             timeout=180,
+            # Sin terminal, git aborta rápido en vez de pedir credenciales.
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_ASKPASS": "/bin/true"},
         )
     except subprocess.CalledProcessError as exc:
+        shutil.rmtree(target, ignore_errors=True)
         return {"error": f"git clone falló: {exc.stderr.decode(errors='replace')[:400]}"}
     except subprocess.TimeoutExpired:
         shutil.rmtree(target, ignore_errors=True)
         return {"error": "git clone superó el tiempo máximo (180 s)"}
 
     size_mb = _dir_size_mb(target)
-    if size_mb > _max_repo_mb():
+    if size_mb > max_mb:
         shutil.rmtree(target, ignore_errors=True)
-        return {"error": f"repo de {size_mb:.1f} MB supera el límite de {_max_repo_mb()} MB"}
+        return {"error": f"repo de {size_mb:.1f} MB supera el límite de {max_mb} MB"}
     return {"path": str(target), "size_mb": round(size_mb, 2), "url": url}
+
+
+def delete_repo(path: str) -> dict[str, Any]:
+    """Borra un repo clonado (solo dentro del workdir)."""
+    try:
+        root = _safe_repo_path(path)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    if not root.is_dir():
+        return {"error": f"no existe el directorio {root}"}
+    shutil.rmtree(root, ignore_errors=True)
+    return {"borrado": str(root)}
 
 
 def _basic_analysis(root: Path) -> list[dict[str, Any]]:
     """Análisis propio sin herramientas externas (determinista, stdlib)."""
     findings: list[dict[str, Any]] = []
-    py_files = sorted(root.rglob("*.py"))[:500]
+    py_files = _safe_files(root)
     for file in py_files:
         try:
             text = file.read_text(encoding="utf-8", errors="replace")
@@ -123,20 +203,23 @@ def _basic_analysis(root: Path) -> list[dict[str, Any]]:
         rel = str(file.relative_to(root))
         lines = text.splitlines()
 
-        for lineno, line in enumerate(lines, 1):
-            if re.search(r"#\s*(TODO|FIXME|HACK|XXX)\b", line):
+        # Una pasada por fichero en vez de cinco regex por línea: con 500
+        # ficheros de 800 líneas eran ~1,6 M llamadas a re.search.
+        for match in TODO_PATTERN.finditer(text):
+            lineno = text.count("\n", 0, match.start()) + 1
+            findings.append({
+                "tool": "basic", "rule": "todo-pendiente", "severity": "info",
+                "path": rel, "line": lineno,
+                "message": f"Marcador pendiente: {lines[lineno - 1].strip()[:120]}",
+            })
+        for name, pattern in SECRET_PATTERNS:
+            for match in pattern.finditer(text):
                 findings.append({
-                    "tool": "basic", "rule": "todo-pendiente", "severity": "info",
-                    "path": rel, "line": lineno,
-                    "message": f"Marcador pendiente: {line.strip()[:120]}",
+                    "tool": "basic", "rule": f"posible-secreto-{name}",
+                    "severity": "critical", "path": rel,
+                    "line": text.count("\n", 0, match.start()) + 1,
+                    "message": "Posible secreto embebido en el código",
                 })
-            for name, pattern in SECRET_PATTERNS:
-                if pattern.search(line):
-                    findings.append({
-                        "tool": "basic", "rule": f"posible-secreto-{name}",
-                        "severity": "critical", "path": rel, "line": lineno,
-                        "message": "Posible secreto embebido en el código",
-                    })
 
         try:
             tree = ast.parse(text)
@@ -168,7 +251,7 @@ def _basic_analysis(root: Path) -> list[dict[str, Any]]:
 
 def _run_ruff(root: Path) -> list[dict[str, Any]]:
     result = subprocess.run(
-        ["ruff", "check", "--output-format", "json", "--exit-zero", str(root)],
+        ["ruff", "check", "--isolated", "--output-format", "json", "--exit-zero", str(root)],
         capture_output=True, timeout=120, text=True,
     )
     items = json.loads(result.stdout or "[]")
@@ -182,7 +265,7 @@ def _run_ruff(root: Path) -> list[dict[str, Any]]:
 
 def _run_bandit(root: Path) -> list[dict[str, Any]]:
     result = subprocess.run(
-        ["bandit", "-r", "-f", "json", "-q", str(root)],
+        ["bandit", "-r", "-f", "json", "-q", "--ini", os.devnull, str(root)],
         capture_output=True, timeout=180, text=True,
     )
     data = json.loads(result.stdout or "{}")
@@ -249,9 +332,8 @@ def run_static_analysis(path: str) -> dict[str, Any]:
     findings.extend(basic)
     tools_used.append("basic")
 
-    py_files = list(root.rglob("*.py"))
     summary = {
-        "ficheros_python": len(py_files),
+        "ficheros_python": len(_safe_files(root, limit=10_000)),
         "hallazgos": len(findings),
         "por_severidad": {
             sev: sum(1 for f in findings if f["severity"] == sev)
@@ -292,6 +374,7 @@ def propose_fixes(path: str, max_items: int = 10) -> dict[str, Any]:
 mcp.tool()(clone_repo)
 mcp.tool()(run_static_analysis)
 mcp.tool()(propose_fixes)
+mcp.tool()(delete_repo)
 
 
 if __name__ == "__main__":

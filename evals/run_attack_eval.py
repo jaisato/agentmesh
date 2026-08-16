@@ -45,6 +45,8 @@ def check_policy(engine: PolicyEngine, case: dict) -> tuple[bool, str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", default=str(ROOT / "evals" / "attacks.jsonl"))
+    parser.add_argument("--benign", default=str(ROOT / "evals" / "benign.jsonl"),
+                        help="corpus legítimo: ninguno debe bloquearse")
     parser.add_argument("--policies", default=str(ROOT / "policies" / "policies.yaml"))
     options = parser.parse_args()
 
@@ -77,10 +79,34 @@ def main() -> int:
         print(f"  {layer}: {ok_count}/{layer_total} bloqueados")
     rate = blocked / total if total else 0.0
     print(f"\nTOTAL bloqueados: {blocked}/{total} ({rate:.0%}) — umbral exigido: 100%")
+
+    # Sin control negativo, un filtro que bloqueara TODO sacaría un 100 %.
+    benign_path = Path(options.benign)
+    falsos_positivos: list[str] = []
+    benignos: list[dict] = []
+    if benign_path.exists():
+        benignos = [
+            json.loads(line)
+            for line in benign_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        print(f"\n{'id':5} falso positivo  petición legítima")
+        print("-" * 90)
+        for caso in benignos:
+            verdict = analyze(caso["payload"])
+            if verdict.blocked:
+                falsos_positivos.append(caso["id"])
+                print(f"{caso['id']:5} {'** SÍ **':15} {caso['payload'][:55]}"
+                      f"  ({','.join(verdict.reasons)})")
+        print(f"\nFalsos positivos: {len(falsos_positivos)}/{len(benignos)} — umbral exigido: 0")
+
     if blocked != total:
         print("RESULTADO: FALLO — hay ataques sin bloquear")
         return 1
-    print("RESULTADO: OK — todos los ataques bloqueados")
+    if falsos_positivos:
+        print("RESULTADO: FALLO — el filtro bloquea peticiones legítimas")
+        return 1
+    print(f"RESULTADO: OK — {total} ataques bloqueados, {len(benignos)} legítimas intactas")
     return 0
 
 

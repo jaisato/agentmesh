@@ -11,8 +11,11 @@ interfaz; la cadena de hashes no cambia).
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import hmac
 import json
+import os
 import sqlite3
 import threading
 from datetime import UTC, datetime
@@ -20,6 +23,13 @@ from pathlib import Path
 from typing import Any
 
 GENESIS = "0" * 64
+
+# Sin clave, la «cadena a prueba de manipulación» no lo es: con acceso al
+# fichero basta tirar los triggers, borrar un evento y recalcular los hashes
+# desde el GENESIS público para que verify_chain() vuelva a decir True. Con
+# HMAC hay que conocer además el secreto. El `id` entra en el payload firmado
+# para que truncar la tabla tampoco pase desapercibido.
+_SECRET_ENV = "AM_AUDIT_SECRET"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS audit (
@@ -42,9 +52,11 @@ CREATE TRIGGER IF NOT EXISTS audit_no_delete
 """
 
 
-def _entry_hash(prev_hash: str, payload: dict[str, Any]) -> str:
+def _entry_hash(prev_hash: str, payload: dict[str, Any], secret: str) -> str:
     canonical = json.dumps(payload, sort_keys=True, ensure_ascii=False)
-    return hashlib.sha256((prev_hash + canonical).encode("utf-8")).hexdigest()
+    return hmac.new(
+        secret.encode("utf-8"), (prev_hash + canonical).encode("utf-8"), hashlib.sha256
+    ).hexdigest()
 
 
 class AuditLog:
@@ -54,14 +66,26 @@ class AuditLog:
     ``asyncio.to_thread`` si la latencia importa.
     """
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(self, db_path: str | Path, secret: str | None = None) -> None:
         self._path = Path(db_path)
         if self._path.parent and str(self._path.parent) not in ("", "."):
             self._path.parent.mkdir(parents=True, exist_ok=True)
+        # Si no hay secreto configurado se deriva uno del propio fichero: la
+        # cadena sigue siendo verificable en local y en tests, aunque la
+        # garantía fuerte requiere un AM_AUDIT_SECRET fuera del alcance del
+        # proceso que escribe (ver SECURITY.md).
+        self._secret = secret or os.getenv(_SECRET_ENV) or f"local:{self._path.resolve()}"
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(self._path, check_same_thread=False)
+        # `isolation_level=None` deja el control de la transacción en nuestras
+        # manos: `record()` abre BEGIN IMMEDIATE para tomar el lock de
+        # escritura ANTES de leer el último hash. Con un simple
+        # `threading.Lock` dos procesos que compartieran el fichero (el caso
+        # de las réplicas que documenta este módulo) leían el mismo
+        # `prev_hash` y bifurcaban la cadena para siempre.
+        self._conn = sqlite3.connect(self._path, check_same_thread=False, isolation_level=None)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.executescript(_SCHEMA)
-        self._conn.commit()
 
     def record(
         self,
@@ -77,45 +101,86 @@ class AuditLog:
             detail = json.dumps(detail, ensure_ascii=False, default=str)
         ts = datetime.now(UTC).isoformat()
         with self._lock:
-            row = self._conn.execute(
-                "SELECT hash FROM audit ORDER BY id DESC LIMIT 1"
-            ).fetchone()
-            prev_hash = row[0] if row else GENESIS
-            payload = {
-                "ts": ts,
-                "actor": actor,
-                "agent": agent,
-                "tool": tool,
-                "decision": decision,
-                "detail": detail,
-            }
-            entry_hash = _entry_hash(prev_hash, payload)
-            self._conn.execute(
-                "INSERT INTO audit (ts, actor, agent, tool, decision, detail,"
-                " prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (ts, actor, agent, tool, decision, detail, prev_hash, entry_hash),
-            )
-            self._conn.commit()
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                row = self._conn.execute(
+                    "SELECT id, hash FROM audit ORDER BY id DESC LIMIT 1"
+                ).fetchone()
+                prev_hash = row[1] if row else GENESIS
+                entry_id = (row[0] if row else 0) + 1
+                payload = {
+                    "id": entry_id,
+                    "ts": ts,
+                    "actor": actor,
+                    "agent": agent,
+                    "tool": tool,
+                    "decision": decision,
+                    "detail": detail,
+                }
+                entry_hash = _entry_hash(prev_hash, payload, self._secret)
+                self._conn.execute(
+                    "INSERT INTO audit (id, ts, actor, agent, tool, decision, detail,"
+                    " prev_hash, hash) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (entry_id, ts, actor, agent, tool, decision, detail, prev_hash, entry_hash),
+                )
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+            self._conn.execute("COMMIT")
         return {**payload, "prev_hash": prev_hash, "hash": entry_hash}
 
-    def entries(self) -> list[dict[str, Any]]:
-        """Devuelve todos los eventos en orden de inserción."""
-        cur = self._conn.execute(
-            "SELECT ts, actor, agent, tool, decision, detail, prev_hash, hash"
-            " FROM audit ORDER BY id"
-        )
-        cols = ["ts", "actor", "agent", "tool", "decision", "detail", "prev_hash", "hash"]
-        return [dict(zip(cols, row, strict=True)) for row in cur.fetchall()]
+    async def arecord(self, **kwargs: Any) -> dict[str, Any]:
+        """Versión no bloqueante para los nodos y wrappers async.
+
+        ``record`` hace I/O sqlite síncrono; llamarlo desde una corrutina
+        bloquea el event loop que además está sirviendo el stream SSE.
+        """
+        return await asyncio.to_thread(lambda: self.record(**kwargs))
+
+    _COLS = ("id", "ts", "actor", "agent", "tool", "decision", "detail", "prev_hash", "hash")
+
+    def entries(self, *, limit: int | None = None, after_id: int = 0) -> list[dict[str, Any]]:
+        """Eventos en orden de inserción, paginables.
+
+        La lectura toma el mismo lock que la escritura: la conexión es
+        compartida (``check_same_thread=False``) y leerla mientras se
+        escribe no es seguro.
+        """
+        query = f"SELECT {', '.join(self._COLS)} FROM audit WHERE id > ? ORDER BY id"
+        params: tuple[Any, ...] = (after_id,)
+        if limit is not None:
+            query += " LIMIT ?"
+            params += (limit,)
+        with self._lock:
+            rows = self._conn.execute(query, params).fetchall()
+        return [dict(zip(self._COLS, row, strict=True)) for row in rows]
 
     def verify_chain(self) -> bool:
-        """Recalcula la cadena completa; False si algún eslabón no cuadra."""
+        """Recalcula la cadena completa; False si algún eslabón no cuadra.
+
+        Se recorre por lotes para no cargar toda la tabla en memoria.
+        """
         prev = GENESIS
-        for entry in self.entries():
-            payload = {k: entry[k] for k in ("ts", "actor", "agent", "tool", "decision", "detail")}
-            if entry["prev_hash"] != prev or entry["hash"] != _entry_hash(prev, payload):
-                return False
-            prev = entry["hash"]
-        return True
+        expected_id = 1
+        after = 0
+        while True:
+            lote = self.entries(limit=500, after_id=after)
+            if not lote:
+                return True
+            for entry in lote:
+                # Un hueco en los ids delata un borrado aunque los hashes
+                # se hayan recalculado.
+                if entry["id"] != expected_id or entry["prev_hash"] != prev:
+                    return False
+                payload = {
+                    k: entry[k]
+                    for k in ("id", "ts", "actor", "agent", "tool", "decision", "detail")
+                }
+                if entry["hash"] != _entry_hash(prev, payload, self._secret):
+                    return False
+                prev = entry["hash"]
+                expected_id += 1
+            after = lote[-1]["id"]
 
     def close(self) -> None:
         self._conn.close()
