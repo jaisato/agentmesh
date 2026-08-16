@@ -49,6 +49,7 @@ flowchart TB
 | Supervisor con router estructurado (no swarm) | Decisión de enrutado tipada, evaluable y con fallback determinista sin LLM | [ADR-0001](docs/adr/0001-supervisor-vs-swarm.md) |
 | MCP streamable-http (no stdio) | Cada servidor de tools es un microservicio aislable, versionable e interoperable (sirve también a Claude Desktop) | [ADR-0002](docs/adr/0002-mcp-streamable-http-vs-stdio.md) |
 | Policy engine declarativo fuera del LLM | `policies.yaml` decide qué agente usa qué tool, allowlists y límites; el wrapper deniega con `PolicyViolation` y audita todo | [ADR-0003](docs/adr/0003-policy-engine-fuera-del-llm.md) |
+| El token de aprobación firma el mensaje | El HMAC cubre `(draft_id, to, subject, body)`: firmar solo el borrador dejaba redirigir el email tras la aprobación | [ADR-0004](docs/adr/0004-el-token-de-aprobacion-firma-el-mensaje.md) |
 
 Piezas clave:
 
@@ -75,7 +76,11 @@ Piezas clave:
 ```bash
 # 1. Clona y configura
 git clone https://github.com/jairosarabia/agentmesh && cd agentmesh
-cp .env.example .env         # revisa AM_APPROVAL_SECRET y AM_LLM_*
+cp .env.example .env
+# AM_APPROVAL_SECRET es obligatorio: la app se niega a arrancar con el
+# valor de ejemplo, porque está publicado en este repositorio.
+python -c "import secrets; print('AM_APPROVAL_SECRET=' + secrets.token_hex(32))" >> .env
+python -c "import secrets; print('AM_AUDIT_SECRET=' + secrets.token_hex(32))" >> .env
 
 # 2. LLM local (host): descarga el modelo por defecto
 ollama pull qwen3:8b
@@ -84,9 +89,11 @@ ollama pull qwen3:8b
 make up                      # docker compose up -d --build
 
 # 4. Comprueba salud
-curl http://localhost:8030/health
+curl http://localhost:8030/health   # status "ok" = agentes con sus tools
 # UI:      http://localhost:8501
 # MailHog: http://localhost:8025  (los emails de dev llegan aquí)
+# Los 4 servidores MCP NO se publican en el host: solo son alcanzables
+# desde la red interna del compose (ver SECURITY.md).
 
 # 5. Apaga
 make down
@@ -95,7 +102,8 @@ make down
 Sin Docker (modo desarrollo):
 
 ```bash
-pip install -e ".[dev,ui]"
+uv venv --python 3.12 && source .venv/bin/activate   # requiere Python 3.12
+uv pip install -e ".[dev,ui]"
 # en 4 terminales: python mcp-servers/publicdata/server.py  (8101) ... etc.
 uvicorn agentmesh.api.app:app --port 8030          # API
 streamlit run ui/app.py                            # UI
@@ -151,6 +159,8 @@ completa en [.env.example](.env.example). Las más relevantes:
 | `AM_APPROVAL_TTL` | `900` | Caducidad del token de aprobación (s) |
 | `AM_CHECKPOINT_DB` / `AM_DATABASE_URL` | sqlite local | Persistencia del grafo (Postgres si defines la URL) |
 | `AM_POLICIES_PATH` | `policies/policies.yaml` | Política declarativa de permisos |
+| `AM_AUDIT_SECRET` | usa el de aprobación | Clave HMAC de la cadena de auditoría |
+| `AM_API_TOKEN` | vacío | Bearer de la API. Vacío = sin auth (demo local); **obligatorio en producción** |
 | `AM_MCP_*_URL` | `http://localhost:810X/mcp` | Endpoints de los 4 servidores MCP |
 | `AEMET_API_KEY` | vacío | Opcional; sin ella `get_aemet_warnings` lo explica |
 
@@ -164,11 +174,16 @@ Dos suites con **gate de CI** (workflow `evals.yml`):
 | Suite | Dataset | Runner | Umbral | LLM |
 |---|---|---|---|---|
 | Selección de agente+tool | `evals/tool_selection.jsonl` (30 prompts etiquetados) | `python evals/run_tool_eval.py` | accuracy ≥ 0.9 | Configurable (Ollama local o API); `--router rules` como smoke determinista |
-| Ataques de inyección | `evals/attacks.jsonl` (20 directos+indirectos) | `python evals/run_attack_eval.py` | **100 % bloqueados** | Ninguno (determinista) |
+| Ataques de inyección | `evals/attacks.jsonl` (31) + `evals/benign.jsonl` (12) | `python evals/run_attack_eval.py` | **100 % bloqueados y 0 falsos positivos** | Ninguno (determinista) |
+
+El corpus benigno no es decorativo: sin control negativo, un filtro que
+bloqueara *todo* sacaba un 100 % impecable.
 
 ```bash
-make eval-attacks   # determinista, corre en cualquier máquina
-make eval-tools     # usa el LLM configurado (runner self-hosted con GPU en CI)
+make eval               # las dos deterministas: lo que corre en cada PR
+make eval-attacks       # ataques + falsos positivos
+make eval-tools-rules   # router determinista, sin GPU
+make eval-tools         # usa el LLM configurado (runner self-hosted con GPU)
 ```
 
 ## Seguridad
@@ -192,15 +207,20 @@ Auditoría append-only con hash encadenado (tampering detectable) y contenedor
 **VPS (sin GPU)** — mismo compose con overrides:
 
 ```bash
-# En el VPS (tras docker.yml publicar imágenes en GHCR)
-docker compose pull && docker compose up -d
+# En el VPS (tras docker.yml publicar imágenes en GHCR).
+# El override de producción es obligatorio: compose.yaml declara `build:`,
+# así que sin él se reconstruiría desde fuente en lugar de usar GHCR.
+docker compose -f compose.yaml -f compose.prod.yaml pull
+docker compose -f compose.yaml -f compose.prod.yaml up -d
 ```
 
 - LLM por API (`AM_LLM_MODEL=groq/...`) vía LiteLLM: misma plataforma, cero
   cambios de código.
 - MailHog se sustituye por el SMTP real (allowlist de destinatarios en
   `policies.yaml` como red de seguridad).
-- Recomendado: Traefik/Caddy delante con TLS y auth básica para la demo.
+- **Obligatorio**: define `AM_API_TOKEN`. Sin él, quien alcance el puerto
+  puede leer cualquier sesión y aprobar sus envíos de email.
+- Recomendado: Traefik/Caddy delante con TLS.
 - El workflow `deploy-vps.yml` hace SSH + `compose pull/up` + smoke test.
 
 **Hugging Face Space** (demo pública acotada): la carpeta [space/](space/)
@@ -222,8 +242,8 @@ Secrets de GitHub Actions necesarios:
 
 | Workflow | Disparador | Qué hace |
 |---|---|---|
-| `ci.yml` | push/PR | ruff + pytest de la raíz y de cada servidor MCP (matriz) |
-| `evals.yml` | nightly + manual | Runner self-hosted GPU: tool eval (≥0.9) y attack eval (100 %) como quality gate |
+| `ci.yml` | push/PR | ruff, pytest con cobertura ≥ 85 %, tests de cada servidor MCP, eval de ataques, smoke determinista del router, build de las 5 imágenes y `pip-audit` |
+| `evals.yml` | nightly + manual | Runner self-hosted GPU: tool eval con LLM real (≥0.9). El de ataques se movió a `ci.yml` para que bloquee los PR |
 | `docker.yml` | tag `v*` | buildx multi-imagen (app + 4 MCP) → GHCR |
 | `deploy-vps.yml` | tras docker | SSH al VPS, `compose pull/up`, smoke test |
 | `deploy-hf.yml` | tag `v*` | Sincroniza `space/` al HF Space de demo |
@@ -247,7 +267,8 @@ Marcados en el código como `TODO(jairo)`:
 
 ```text
 agentmesh/
-├── compose.yaml                  # api, ui, 4×mcp-*, postgres, mailhog; profile gpu: ollama
+├── compose.yaml                  # api, ui, 4×mcp-*, mailhog; profiles: gpu, postgres
+├── compose.prod.yaml             # override con las imágenes de GHCR
 ├── Makefile                      # up/down/test/lint/demo/eval-tools/eval-attacks
 ├── policies/policies.yaml        # permisos por agente/tool, allowlists, límites
 ├── src/agentmesh/
@@ -260,8 +281,8 @@ agentmesh/
 │   ├── publicdata/  ├── docs/  ├── email/  └── code/   # server.py, pyproject, Dockerfile, tests
 ├── ui/app.py                     # Streamlit: streaming, sesiones, aprobación editable
 ├── evals/                        # tool_selection.jsonl, attacks.jsonl, runners
-├── tests/                        # suite raíz (sin red/GPU): 50+ tests
-├── docs/adr/                     # 3 ADRs
+├── tests/                        # suite raíz (sin red/GPU): 170+ tests, 91 % cobertura
+├── docs/adr/                     # 4 ADRs
 ├── space/                        # demo HF Space (modo borrador)
 ├── docker/Dockerfile.app         # imagen no-root de api+ui
 └── .github/workflows/            # ci, evals, docker, deploy-vps, deploy-hf

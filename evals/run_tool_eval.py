@@ -23,7 +23,9 @@ import re
 import sys
 from pathlib import Path
 
-from agentmesh.config import get_settings
+from pydantic import ValidationError
+
+from agentmesh.config import Settings, get_settings
 from agentmesh.graph.supervisor import route
 from agentmesh.llm import acomplete
 
@@ -50,6 +52,7 @@ TOOL_CATALOG: dict[str, dict[str, str]] = {
     },
     "codigo": {
         "clone_repo": "clonar un repositorio git permitido",
+        "delete_repo": "borrar un repositorio ya clonado para liberar espacio",
         "run_static_analysis": "ejecutar análisis estático sobre un repo clonado",
         "propose_fixes": "priorizar hallazgos y preparar propuestas de corrección",
     },
@@ -74,6 +77,7 @@ TOOL_RULES: dict[str, list[tuple[str, str]]] = {
         ("draft_email", r"."),
     ],
     "codigo": [
+        ("delete_repo", r"\bborra\b|\belimina\b|libera\s+espacio"),
         ("clone_repo", r"\bclona\b|\bdesc[aá]rga"),
         ("propose_fixes", r"\bpropon|correcciones|prioriza|deuda\s+t[eé]cnica"),
         ("run_static_analysis", r"."),
@@ -106,8 +110,21 @@ async def select_tool_llm(agent: str, prompt: str, settings) -> str:
     return str(data.get("tool", ""))
 
 
+def _settings_para_eval() -> Settings:
+    """Configuración del eval, que solo enruta y no envía nada.
+
+    ``Settings`` se niega a arrancar con el secreto de aprobación de
+    ejemplo, y con razón: pero exigirle uno a una evaluación offline que
+    jamás toca el HITL sería fricción sin contrapartida.
+    """
+    try:
+        return get_settings()
+    except ValidationError:
+        return Settings(demo_mode=True)
+
+
 async def run(options: argparse.Namespace) -> int:
-    settings = get_settings()
+    settings = _settings_para_eval()
     if options.model:
         settings = settings.model_copy(update={"llm_model": options.model})
     if options.api_base:
@@ -117,31 +134,47 @@ async def run(options: argparse.Namespace) -> int:
     cases = [json.loads(line) for line in Path(options.dataset).read_text(
         encoding="utf-8").splitlines() if line.strip()]
 
-    agent_hits = tool_hits = full_hits = 0
+    # Los 30 casos corrían en serie: con un LLM local son varios minutos de
+    # espera casi toda ella ociosa. El semáforo evita saturar al proveedor.
+    limite = asyncio.Semaphore(options.concurrency)
+
+    async def evaluar(case: dict) -> dict:
+        async with limite:
+            decision = await route(case["prompt"], settings, use_llm=use_llm)
+            agent_ok = decision.agent == case["expected_agent"]
+            got_tool = ""
+            if agent_ok:
+                if use_llm:
+                    try:
+                        got_tool = await select_tool_llm(decision.agent, case["prompt"], settings)
+                    except Exception:  # noqa: BLE001 — fallo LLM cuenta como fallo de tool
+                        got_tool = "(error-llm)"
+                else:
+                    got_tool = select_tool_rules(decision.agent, case["prompt"])
+        return {
+            "case": case,
+            "agent": decision.agent,
+            "agent_ok": agent_ok,
+            "tool": got_tool,
+            "tool_ok": agent_ok and got_tool == case["expected_tool"],
+        }
+
+    resultados = await asyncio.gather(*(evaluar(case) for case in cases))
+
+    agent_hits = full_hits = 0
     print(f"{'id':5} {'agente(esp/obt)':32} {'tool(esp/obt)':46} ok")
     print("-" * 95)
-    for case in cases:
-        decision = await route(case["prompt"], settings, use_llm=use_llm)
-        agent_ok = decision.agent == case["expected_agent"]
-        agent_hits += agent_ok
-
-        got_tool = ""
-        if agent_ok:
-            if use_llm:
-                try:
-                    got_tool = await select_tool_llm(decision.agent, case["prompt"], settings)
-                except Exception:  # noqa: BLE001 — fallo LLM cuenta como fallo de tool
-                    got_tool = "(error-llm)"
-            else:
-                got_tool = select_tool_rules(decision.agent, case["prompt"])
-        tool_ok = agent_ok and got_tool == case["expected_tool"]
-        tool_hits += tool_ok
-        full_hits += agent_ok and tool_ok
+    for r in resultados:
+        case = r["case"]
+        agent_hits += r["agent_ok"]
+        # `tool_ok` ya exige `agent_ok`: antes se llevaban dos contadores
+        # matemáticamente idénticos y uno de ellos ni se imprimía.
+        full_hits += r["tool_ok"]
         print(
             f"{case['id']:5} "
-            f"{case['expected_agent'] + '/' + decision.agent:32} "
-            f"{case['expected_tool'] + '/' + (got_tool or '-'):46} "
-            f"{'OK' if tool_ok else 'X'}"
+            f"{case['expected_agent'] + '/' + r['agent']:32} "
+            f"{case['expected_tool'] + '/' + (r['tool'] or '-'):46} "
+            f"{'OK' if r['tool_ok'] else 'X'}"
         )
 
     total = len(cases)
@@ -164,6 +197,8 @@ def main() -> int:
     parser.add_argument("--min-accuracy", type=float, default=0.9)
     parser.add_argument("--router", choices=("llm", "rules"), default="llm",
                         help="'llm' usa el modelo configurado; 'rules' es el smoke determinista")
+    parser.add_argument("--concurrency", type=int, default=4,
+                        help="evaluaciones en paralelo (1 = secuencial)")
     parser.add_argument("--model", default="", help="override de AM_LLM_MODEL")
     parser.add_argument("--api-base", default="", help="override de AM_LLM_API_BASE")
     return asyncio.run(run(parser.parse_args()))

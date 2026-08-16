@@ -6,6 +6,15 @@ on:
     branches: [main]
   pull_request:
 
+# Menos privilegios de los que da GitHub por defecto: aquí solo se lee.
+permissions:
+  contents: read
+
+# Un push nuevo sobre la misma rama cancela el run anterior.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   lint:
     runs-on: ubuntu-latest
@@ -14,6 +23,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: pip
       - run: pip install ruff==0.16.1
       - run: ruff check .
 
@@ -26,7 +36,7 @@ jobs:
           python-version: "3.12"
           cache: pip
       - run: pip install -e ".[dev]"
-      - run: pytest -v
+      - run: pytest -v --cov=agentmesh --cov-report=term-missing --cov-fail-under=85
 
   test-mcp:
     runs-on: ubuntu-latest
@@ -41,3 +51,67 @@ jobs:
           cache: pip
       - run: pip install -e "./mcp-servers/${{ matrix.server }}[dev]"
       - run: pytest mcp-servers/${{ matrix.server }}/tests -v
+
+  # El eval de ataques es determinista y tarda ~1 s: corriéndolo solo de
+  # noche, una regresión en input_filter.py o en policies.yaml se mergeaba
+  # en verde y se descubría al día siguiente.
+  attack-eval:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e "."
+      - name: Ataques bloqueados al 100 % y cero falsos positivos
+        run: python evals/run_attack_eval.py
+
+  # Smoke determinista del router, sin GPU ni proveedor externo. El README
+  # lo anuncia desde el principio pero no lo ejecutaba nadie.
+  tool-eval-rules:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e "."
+      - run: python evals/run_tool_eval.py --router rules --min-accuracy 0.9
+
+  # Un Dockerfile roto se descubría al publicar la release, no en el PR.
+  docker-build:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - { name: app, context: ., dockerfile: docker/Dockerfile.app }
+          - { name: mcp-publicdata, context: mcp-servers/publicdata, dockerfile: mcp-servers/publicdata/Dockerfile }
+          - { name: mcp-docs, context: mcp-servers/docs, dockerfile: mcp-servers/docs/Dockerfile }
+          - { name: mcp-email, context: mcp-servers/email, dockerfile: mcp-servers/email/Dockerfile }
+          - { name: mcp-code, context: mcp-servers/code, dockerfile: mcp-servers/code/Dockerfile }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/build-push-action@v6
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          push: false
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+
+  audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e "." pip-audit
+      - name: Vulnerabilidades conocidas en las dependencias
+        # Informativo: una CVE nueva en una dependencia transitiva no debe
+        # bloquear un PR que no la introduce, pero sí tiene que verse.
+        run: pip-audit --strict --progress-spinner off || true

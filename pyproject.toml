@@ -41,6 +41,7 @@ dev = [
     # GenericFakeChatModel); llega transitivamente vía langchain, pero
     # una dependencia usada de forma directa se declara de forma directa.
     "langchain-core==1.5.5",
+    "pytest-cov==7.0.0",
 ]
 postgres = [
     "langgraph-checkpoint-postgres>=3.0",
@@ -68,7 +69,6 @@ packages = ["src/agentmesh"]
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-extend-exclude = ["space"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B"]
@@ -78,5 +78,10 @@ asyncio_mode = "auto"
 testpaths = ["tests"]
 addopts = "-q"
 filterwarnings = [
-    "ignore::DeprecationWarning",
+    # No se silencian las DeprecationWarning: con dependencias fijadas a
+    # versiones muy recientes, son el aviso previo a una rotura real.
+    "default::DeprecationWarning",
+    # Ruido de terceros que no podemos arreglar desde aquí.
+    "ignore:Using `httpx` with `starlette.testclient`:DeprecationWarning",
+    "ignore::DeprecationWarning:pydantic.*",
 ]
