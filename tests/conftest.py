@@ -3,12 +3,34 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
 from pathlib import Path
 
 import pytest
 
 ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture(autouse=True)
+def entorno_aislado(monkeypatch):
+    """Aísla la suite del entorno real de la máquina.
+
+    ``Settings`` declara ``env_file=".env"`` (config.py), así que cualquier
+    ``Settings()` construido en un test absorbería el ``.env`` del
+    desarrollador: la suite sería verde en CI y potencialmente roja en local
+    (o al revés). Aquí se limpian todas las ``AM_*`` y se apunta el
+    ``env_file`` a una ruta inexistente, de modo que los tests siempre ven
+    los valores por defecto salvo que ellos mismos los fijen.
+    """
+    from agentmesh.config import Settings, get_settings
+
+    for key in [k for k in os.environ if k.startswith(("AM_", "AEMET_"))]:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
 
 
 def load_mcp_server(name: str, monkeypatch=None, env: dict[str, str] | None = None):

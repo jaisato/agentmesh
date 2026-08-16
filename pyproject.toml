@@ -37,6 +37,10 @@ dev = [
     "pytest-asyncio==1.4.0",
     "respx==0.23.1",
     "ruff==0.16.1",
+    # Los tests importan langchain_core directamente (mensajes y
+    # GenericFakeChatModel); llega transitivamente vía langchain, pero
+    # una dependencia usada de forma directa se declara de forma directa.
+    "langchain-core==1.5.5",
 ]
 postgres = [
     "langgraph-checkpoint-postgres>=3.0",

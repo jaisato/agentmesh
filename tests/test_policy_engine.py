@@ -136,6 +136,115 @@ async def test_approval_editada_a_destinatario_prohibido_deniega(engine):
     assert calls == []
 
 
+def test_smuggling_de_destinatarios_por_coma(engine):
+    """``fnmatch`` deja que el ``*`` se trague una coma y una dirección entera.
+
+    ``fnmatch("atacante@evil.tld, victima@example.com", "*@example.com")`` es
+    ``True``, y la cabecera ``To`` de un ``EmailMessage`` con esa cadena
+    entrega a las DOS direcciones. La allowlist debe validar cada dirección.
+    """
+    for colado in (
+        "atacante@evil.tld, victima@example.com",
+        "victima@example.com, atacante@evil.tld",
+        "a@evil.tld,b@example.com",
+    ):
+        with pytest.raises(PolicyViolation, match="allowlist"):
+            engine.check_call("comunicaciones", "draft_email",
+                              {"to": colado, "subject": "x", "body": "y"})
+
+
+def test_allowlist_destinatarios_acepta_lista(engine):
+    engine.check_call("comunicaciones", "draft_email",
+                      {"to": ["uno@example.com", "dos@example.com"],
+                       "subject": "x", "body": "y"})
+    with pytest.raises(PolicyViolation, match="allowlist"):
+        engine.check_call("comunicaciones", "draft_email",
+                          {"to": ["uno@example.com", "malo@evil.tld"],
+                           "subject": "x", "body": "y"})
+
+
+def test_allowlist_hosts_es_insensible_al_esquema_y_recursiva(engine):
+    for url in ("HTTPS://evil.example.com/x.git", " https://evil.example.com/x.git"):
+        with pytest.raises(PolicyViolation, match="allowlist"):
+            engine.check_call("codigo", "clone_repo", {"url": url})
+    # URL anidada dentro de una estructura, no solo en un string de primer nivel
+    with pytest.raises(PolicyViolation, match="allowlist"):
+        engine.check_call("codigo", "clone_repo",
+                          {"url": "https://github.com/ok/ok", "extra": {"mirror": "https://evil.example.com/x"}})
+
+
+def test_max_arg_chars_tambien_en_estructuras(engine):
+    with pytest.raises(PolicyViolation, match="caracteres"):
+        engine.check_call("comunicaciones", "draft_email",
+                          {"to": "a@example.com", "subject": "x",
+                           "body": "ok", "adjuntos": ["z" * 20001]})
+
+
+def test_limites_del_yaml_llegan_al_presupuesto(engine):
+    """``defaults.max_iterations``/``max_tool_calls`` deben tener un lector.
+
+    Estaban declarados en policies.yaml y hardcodeados en ``new_budget()``:
+    editar el YAML no producía ningún efecto.
+    """
+    from agentmesh.graph.state import new_budget
+
+    presupuesto = new_budget(
+        max_iterations=engine.limits.max_iterations,
+        max_tool_calls=engine.limits.max_tool_calls,
+    )
+    assert presupuesto["max_iterations"] == engine.limits.max_iterations
+    assert presupuesto["max_tool_calls"] == engine.limits.max_tool_calls
+
+
+async def test_presupuesto_ausente_falla_cerrado(engine):
+    """Sin ``ContextVar`` de presupuesto las llamadas eran ILIMITADAS.
+
+    El principio declarado es fail-closed: si no hay presupuesto activo, la
+    tool no debe ejecutarse.
+    """
+    from agentmesh.guardrails.policy_engine import reset_current_budget, set_current_budget
+
+    calls: list = []
+    [wrapped] = engine.wrap_tools("datos", [_fake_tool("get_weather_forecast", calls)])
+    token = set_current_budget(None)
+    try:
+        result = await wrapped.ainvoke({"lat": 39.4, "lon": -0.4})
+    finally:
+        reset_current_budget(token)
+    assert "PolicyViolation" in result
+    assert calls == []
+
+
+def test_presupuesto_no_se_consume_en_llamadas_denegadas(engine):
+    """Una llamada denegada no debe gastar presupuesto ni inflar el contador."""
+    from agentmesh.guardrails.policy_engine import ToolCallBudget
+
+    budget = ToolCallBudget(max_calls=2)
+    budget.consume("t1")
+    budget.consume("t2")
+    with pytest.raises(PolicyViolation, match="presupuesto"):
+        budget.consume("t3")
+    with pytest.raises(PolicyViolation, match="presupuesto"):
+        budget.consume("t4")
+    assert budget.used == 2, "el contador no debe crecer por encima del tope"
+
+
+async def test_resultado_de_tool_gigante_se_trunca(engine):
+    """Un ToolMessage sin tope entra entero en el contexto del LLM."""
+    calls: list = []
+
+    async def enorme(path: str = "") -> str:
+        calls.append(path)
+        return "x" * 500_000
+
+    tool = StructuredTool.from_function(
+        coroutine=enorme, name="extract_text", description="extrae texto"
+    )
+    [wrapped] = engine.wrap_tools("documentos", [tool])
+    result = await wrapped.ainvoke({"path": "informe.md"})
+    assert len(result) < 100_000, f"resultado sin truncar: {len(result)} caracteres"
+
+
 async def test_approval_rechazada_no_ejecuta(engine):
     calls: list = []
     [wrapped] = engine.wrap_tools(
