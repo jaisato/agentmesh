@@ -1,0 +1,37 @@
+# Contexto de build mínimo. Sin este fichero el daemon recibía .env con los
+# secretos reales, la base de datos de runtime y el grafo de graft.
+
+# Secretos y entorno
+.env
+*.local
+
+# Datos de runtime
+data/
+*.sqlite3
+*.db
+
+# Entornos y cachés
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Control de versiones y herramientas
+.git/
+.github/
+.claude/
+graft/
+.ignore
+.mcp.json
+
+# Tests y documentación: no van en las imágenes
+tests/
+docs/
+*.md
+!README.md

@@ -20,16 +20,27 @@ services:
       AM_MCP_CODE_URL: http://mcp-code:8104/mcp
       AM_CHECKPOINT_DB: /data/checkpoints.sqlite3
       AM_AUDIT_DB: /data/audit.sqlite3
+      # MISMO origen que mcp-email: si divergen, toda aprobacion se
+      # rechaza en silencio y solo se descubre al intentar enviar.
+      AM_APPROVAL_SECRET: ${AM_APPROVAL_SECRET:?define AM_APPROVAL_SECRET en .env}
+      AM_APPROVAL_TTL: ${AM_APPROVAL_TTL:-900}
+      AM_AUDIT_SECRET: ${AM_AUDIT_SECRET:-${AM_APPROVAL_SECRET}}
+      AM_API_TOKEN: ${AM_API_TOKEN:-}
+      AM_DEMO_MODE: ${AM_DEMO_MODE:-0}
     volumes:
       - api-data:/data
       - docs-data:/data/docs        # compartido con mcp-docs para las rutas de ficheros
     extra_hosts:
       - "host.docker.internal:host-gateway"   # alcanza el Ollama del host
     depends_on:
-      - mcp-publicdata
-      - mcp-docs
-      - mcp-email
-      - mcp-code
+      mcp-publicdata:
+        condition: service_healthy
+      mcp-docs:
+        condition: service_healthy
+      mcp-email:
+        condition: service_healthy
+      mcp-code:
+        condition: service_healthy
     restart: unless-stopped
 
   ui:
@@ -41,40 +52,105 @@ services:
       - "8501:8501"
     environment:
       AM_API_URL: http://api:8030
+      AM_API_TOKEN: ${AM_API_TOKEN:-}
     depends_on:
       - api
     restart: unless-stopped
 
   mcp-publicdata:
     build: ./mcp-servers/publicdata
-    ports:
-      - "8101:8101"
+    # Sin `ports:`: solo alcanzable desde la red interna del compose.
+    # Publicados en el host, cualquiera podia invocar sus tools saltandose
+    # el policy engine entero (SECURITY.md, LLM06).
+    expose:
+      - "8101"
     environment:
       AEMET_API_KEY: ${AEMET_API_KEY:-}
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    mem_limit: 256m
+    pids_limit: 128
+    tmpfs:
+      - /tmp:size=32m
+    healthcheck:
+      # `depends_on` solo garantiza que el contenedor arranco, no que este
+      # sirviendo: sin esto la API ganaba la carrera y se quedaba sin tools.
+      test: ["CMD", "python", "-c",
+             "import socket,sys; s=socket.create_connection(('127.0.0.1',8101),2); s.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
     restart: unless-stopped
 
   mcp-docs:
     build: ./mcp-servers/docs
-    ports:
-      - "8102:8102"
+    # Sin `ports:`: solo alcanzable desde la red interna del compose.
+    # Publicados en el host, cualquiera podia invocar sus tools saltandose
+    # el policy engine entero (SECURITY.md, LLM06).
+    expose:
+      - "8102"
     volumes:
       - docs-data:/data/docs
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    mem_limit: 256m
+    pids_limit: 128
+    tmpfs:
+      - /tmp:size=64m
+    healthcheck:
+      # `depends_on` solo garantiza que el contenedor arranco, no que este
+      # sirviendo: sin esto la API ganaba la carrera y se quedaba sin tools.
+      test: ["CMD", "python", "-c",
+             "import socket,sys; s=socket.create_connection(('127.0.0.1',8102),2); s.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
     restart: unless-stopped
 
   mcp-email:
     build: ./mcp-servers/email
-    ports:
-      - "8103:8103"
+    # Sin `ports:`: solo alcanzable desde la red interna del compose.
+    # Publicados en el host, cualquiera podia invocar sus tools saltandose
+    # el policy engine entero (SECURITY.md, LLM06).
+    expose:
+      - "8103"
     environment:
       AM_APPROVAL_SECRET: ${AM_APPROVAL_SECRET:?define AM_APPROVAL_SECRET en .env}
       AM_APPROVAL_TTL: ${AM_APPROVAL_TTL:-900}
+      AM_DEMO_MODE: ${AM_DEMO_MODE:-0}
       AM_SMTP_HOST: mailhog
       AM_SMTP_PORT: "1025"
       AM_EMAIL_FROM: ${AM_EMAIL_FROM:-agentmesh@example.com}
     volumes:
       - email-data:/data
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    mem_limit: 256m
+    pids_limit: 128
+    tmpfs:
+      - /tmp:size=32m
     depends_on:
       - mailhog
+    healthcheck:
+      # `depends_on` solo garantiza que el contenedor arranco, no que este
+      # sirviendo: sin esto la API ganaba la carrera y se quedaba sin tools.
+      test: ["CMD", "python", "-c",
+             "import socket,sys; s=socket.create_connection(('127.0.0.1',8103),2); s.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
     restart: unless-stopped
 
   # --------------------------------------------------------------
@@ -93,8 +169,11 @@ services:
   # --------------------------------------------------------------
   mcp-code:
     build: ./mcp-servers/code
-    ports:
-      - "8104:8104"
+    # Sin `ports:`: solo alcanzable desde la red interna del compose.
+    # Publicados en el host, cualquiera podia invocar sus tools saltandose
+    # el policy engine entero (SECURITY.md, LLM06).
+    expose:
+      - "8104"
     environment:
       AM_CODE_ALLOWED_HOSTS: ${AM_CODE_ALLOWED_HOSTS:-github.com,gitlab.com}
       AM_CODE_MAX_REPO_MB: ${AM_CODE_MAX_REPO_MB:-50}
@@ -108,10 +187,22 @@ services:
       - /tmp:size=256m,mode=1777
     mem_limit: 512m
     pids_limit: 128
+    healthcheck:
+      # `depends_on` solo garantiza que el contenedor arranco, no que este
+      # sirviendo: sin esto la API ganaba la carrera y se quedaba sin tools.
+      test: ["CMD", "python", "-c",
+             "import socket,sys; s=socket.create_connection(('127.0.0.1',8104),2); s.close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
     restart: unless-stopped
 
+  # Solo si usas el checkpointer Postgres (AM_DATABASE_URL):
+  #   docker compose --profile postgres up -d
   postgres:
     image: postgres:16-alpine
+    profiles: ["postgres"]
     ports:
       - "5434:5432"
     environment:

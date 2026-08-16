@@ -1,1 +1,3 @@
-streamlit>=1.40
+# `width=` en st.button exige Streamlit >= 1.49; 1.61.1 es la version
+# verificada y la que fija sdk_version en el README del Space.
+streamlit>=1.61

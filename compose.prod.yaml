@@ -1,0 +1,39 @@
+# ============================================================
+# AgentMesh — override de producción: usa las imágenes publicadas
+# en GHCR en lugar de construir desde el árbol de fuentes.
+#
+#   docker compose -f compose.yaml -f compose.prod.yaml pull
+#   docker compose -f compose.yaml -f compose.prod.yaml up -d
+#
+# Sin este fichero, `docker compose pull` no puede funcionar:
+# compose.yaml declara `build:` y ningún `image:`, así que las cinco
+# imágenes que publica docker.yml en GHCR no las referenciaba nadie y
+# el despliegue del VPS reconstruía desde fuente (o fallaba).
+#
+# La etiqueta se elige con AM_IMAGE_TAG (por defecto, latest).
+# ============================================================
+
+services:
+  api:
+    image: ghcr.io/jairosarabia/agentmesh-app:${AM_IMAGE_TAG:-latest}
+    build: !reset null
+
+  ui:
+    image: ghcr.io/jairosarabia/agentmesh-app:${AM_IMAGE_TAG:-latest}
+    build: !reset null
+
+  mcp-publicdata:
+    image: ghcr.io/jairosarabia/agentmesh-mcp-publicdata:${AM_IMAGE_TAG:-latest}
+    build: !reset null
+
+  mcp-docs:
+    image: ghcr.io/jairosarabia/agentmesh-mcp-docs:${AM_IMAGE_TAG:-latest}
+    build: !reset null
+
+  mcp-email:
+    image: ghcr.io/jairosarabia/agentmesh-mcp-email:${AM_IMAGE_TAG:-latest}
+    build: !reset null
+
+  mcp-code:
+    image: ghcr.io/jairosarabia/agentmesh-mcp-code:${AM_IMAGE_TAG:-latest}
+    build: !reset null

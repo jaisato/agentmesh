@@ -53,7 +53,9 @@ guard-ml = [
     "torch>=2.6",
 ]
 ui = [
-    "streamlit>=1.40",
+    # `width=` en st.button y st.columns exige una version reciente:
+    # con 1.40 la UI revienta al renderizar.
+    "streamlit>=1.61",
 ]
 
 [build-system]

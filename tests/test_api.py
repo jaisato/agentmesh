@@ -79,12 +79,16 @@ class FakeRegistry:
         return list(self.running)
 
 
-def make_client(graph, registry=None):
+def _provider(graph):
     async def provider():
         return graph
 
+    return provider
+
+
+def make_client(graph, registry=None):
     app = create_app(
-        graph_provider=provider,
+        graph_provider=_provider(graph),
         registry=registry or FakeRegistry(),
         settings=Settings(approval_secret=SECRET),
     )
@@ -204,6 +208,36 @@ def test_history_mapea_roles_e_interrupt():
 def test_sessions_vacio_sin_checkpointer():
     with make_client(FakeGraph()) as client:
         assert client.get("/sessions").json() == []
+
+
+def test_token_opcional_de_la_api():
+    """Vacío = demo local sin fricción; definido = obligatorio.
+
+    Sin autenticación, quien alcanzara el puerto podía leer el historial de
+    cualquier sesión y aprobar sus envíos de email.
+    """
+    app = create_app(
+        graph_provider=_provider(FakeGraph(snap=snapshot())),
+        registry=FakeRegistry(),
+        settings=Settings(approval_secret=SECRET, api_token="token-secreto"),
+    )
+    with TestClient(app) as client:
+        # /health queda abierto: lo consultan los healthchecks del compose.
+        assert client.get("/health").status_code == 200
+
+        assert client.get("/sessions").status_code == 401
+        assert client.get("/sessions/t1/history").status_code == 401
+        assert client.post("/sessions/t1/approve", json={}).status_code == 401
+        assert client.post("/sessions/t1/cancel").status_code == 401
+
+        cabeceras = {"Authorization": "Bearer token-secreto"}
+        assert client.get("/sessions", headers=cabeceras).status_code == 200
+        assert client.get("/sessions", headers={"Authorization": "Bearer otro"}).status_code == 401
+
+
+def test_sin_token_configurado_no_hay_friccion():
+    with make_client(FakeGraph()) as client:
+        assert client.get("/sessions").status_code == 200
 
 
 def test_health_avisa_de_agentes_sin_tools():

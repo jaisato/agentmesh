@@ -7,6 +7,13 @@ on:
     types: [completed]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-vps
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-latest
@@ -14,16 +21,42 @@ jobs:
     steps:
       - name: Desplegar por SSH
         uses: appleboy/ssh-action@v1.2.0
+        env:
+          # Por `envs:` y no interpolado en el script: en la línea de
+          # comandos el secreto queda visible en la tabla de procesos del
+          # VPS y en el historial de la shell.
+          AM_APPROVAL_SECRET: ${{ secrets.AM_APPROVAL_SECRET }}
+          AM_AUDIT_SECRET: ${{ secrets.AM_AUDIT_SECRET }}
+          AM_API_TOKEN: ${{ secrets.AM_API_TOKEN }}
         with:
           host: ${{ secrets.VPS_HOST }}
           username: ${{ secrets.VPS_USER }}
           key: ${{ secrets.VPS_SSH_KEY }}
+          envs: AM_APPROVAL_SECRET,AM_AUDIT_SECRET,AM_API_TOKEN
           script: |
+            set -euo pipefail
             cd /opt/agentmesh
-            docker compose pull
-            AM_APPROVAL_SECRET='${{ secrets.AM_APPROVAL_SECRET }}' docker compose up -d
+            # El override de producción es obligatorio: sin él compose
+            # reconstruiría desde fuente en vez de usar las imágenes de GHCR.
+            COMPOSE="docker compose -f compose.yaml -f compose.prod.yaml"
+            $COMPOSE pull
+            $COMPOSE up -d --remove-orphans
             docker system prune -f
+
       - name: Smoke test
         run: |
-          sleep 20
-          curl --fail --max-time 10 "${{ secrets.VPS_HEALTH_URL }}"
+          set -euo pipefail
+          # Reintentos en vez de un `sleep 20` a ciegas: el arranque depende
+          # de que los cuatro servidores MCP pasen su healthcheck.
+          for intento in $(seq 1 30); do
+            if respuesta=$(curl --fail --silent --max-time 10 "${{ secrets.VPS_HEALTH_URL }}"); then
+              echo "$respuesta"
+              # `graph_ready` no basta: la plataforma puede arrancar con los
+              # agentes sin ninguna tool si los servidores MCP no respondieron.
+              echo "$respuesta" | grep -q '"status": *"ok"' && exit 0
+              echo "La API responde pero está degradada; reintentando…"
+            fi
+            sleep 5
+          done
+          echo "La API no llegó a estado 'ok'" >&2
+          exit 1

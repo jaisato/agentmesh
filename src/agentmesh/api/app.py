@@ -20,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import secrets
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
@@ -112,7 +113,24 @@ def create_app(
         lifespan=lifespan,
     )
 
+    def _exigir_token(request: Request) -> None:
+        """Bearer opcional. Vacío = sin auth (demo local); definido = obligatorio.
+
+        La API no tenía autenticación de ningún tipo: quien alcanzara el
+        puerto podía leer el historial de cualquier sesión y **aprobar sus
+        envíos de email**. Ver SECURITY.md.
+        """
+        esperado = settings.api_token
+        if not esperado:
+            return
+        cabecera = request.headers.get("authorization", "")
+        prefijo = "bearer "
+        recibido = cabecera[len(prefijo):] if cabecera.lower().startswith(prefijo) else ""
+        if not secrets.compare_digest(recibido, esperado):
+            raise HTTPException(401, "falta o no es válido el token de la API")
+
     def _graph(request: Request) -> Any:
+        _exigir_token(request)
         graph = request.app.state.graph
         if graph is None:
             raise HTTPException(503, "El grafo no está disponible (¿servidores MCP caídos?)")

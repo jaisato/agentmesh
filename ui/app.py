@@ -17,6 +17,9 @@ import httpx
 import streamlit as st
 
 API_URL = os.getenv("AM_API_URL", "http://localhost:8030")
+#: Bearer opcional: vacío en la demo local, obligatorio en producción.
+API_TOKEN = os.getenv("AM_API_TOKEN", "")
+AUTH_HEADERS = {"Authorization": f"Bearer {API_TOKEN}"} if API_TOKEN else {}
 
 st.set_page_config(page_title="AgentMesh", page_icon="🕸️", layout="wide")
 
@@ -25,13 +28,15 @@ st.set_page_config(page_title="AgentMesh", page_icon="🕸️", layout="wide")
 # Utilidades API
 # ----------------------------------------------------------------------
 def api_get(path: str) -> Any:
-    response = httpx.get(f"{API_URL}{path}", timeout=30)
+    response = httpx.get(f"{API_URL}{path}", timeout=30, headers=AUTH_HEADERS)
     response.raise_for_status()
     return response.json()
 
 
 def api_post(path: str, payload: dict[str, Any] | None = None) -> Any:
-    response = httpx.post(f"{API_URL}{path}", json=payload or {}, timeout=300)
+    response = httpx.post(
+        f"{API_URL}{path}", json=payload or {}, timeout=300, headers=AUTH_HEADERS
+    )
     response.raise_for_status()
     return response.json()
 
@@ -42,7 +47,8 @@ def iter_sse(message: str, thread_id: str | None):
     if thread_id:
         payload["thread_id"] = thread_id
     with httpx.stream(
-        "POST", f"{API_URL}/chat", json=payload, timeout=httpx.Timeout(300, connect=10)
+        "POST", f"{API_URL}/chat", json=payload,
+        timeout=httpx.Timeout(300, connect=10), headers=AUTH_HEADERS,
     ) as response:
         response.raise_for_status()
         event = ""
