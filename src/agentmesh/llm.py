@@ -49,12 +49,18 @@ async def acomplete(
 
 
 def chat_model(settings: Settings) -> Any:
-    """Devuelve un ``ChatLiteLLM`` configurado (import lazy)."""
+    """Devuelve un ``ChatLiteLLM`` configurado (import lazy).
+
+    El timeout se propaga igual que en ``acomplete``: sin él, un proveedor
+    colgado dejaba al agente esperando indefinidamente (``acomplete`` sí lo
+    aplicaba, así que el router caía a reglas y el agente no).
+    """
     from langchain_litellm import ChatLiteLLM  # lazy
 
     return ChatLiteLLM(
         model=settings.llm_model,
         api_base=settings.llm_api_base or None,
         api_key=settings.llm_api_key or None,
-        temperature=0.1,
+        temperature=settings.llm_temperature,
+        request_timeout=settings.llm_timeout,
     )

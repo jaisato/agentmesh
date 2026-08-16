@@ -29,6 +29,33 @@ REE_PRICES = "https://apidatos.ree.es/es/datos/mercados/precios-mercados-tiempo-
 AEMET_WARNINGS = "https://opendata.aemet.es/opendata/api/avisos_cap/ultimoelaborado/area/{area}"
 
 TIMEOUT = httpx.Timeout(15.0)
+# Tope de respuesta: `response.json()` sin límite deja que un upstream
+# hostil o comprometido reviente la memoria del contenedor.
+MAX_RESPONSE_BYTES = 5 * 1024 * 1024
+
+_client: httpx.AsyncClient | None = None
+
+
+def _http() -> httpx.AsyncClient:
+    """Cliente compartido: abrir uno por llamada rehace el TLS cada vez."""
+    global _client
+    if _client is None or _client.is_closed:
+        _client = httpx.AsyncClient(
+            timeout=TIMEOUT,
+            limits=httpx.Limits(max_connections=10, max_keepalive_connections=5),
+            headers={"User-Agent": "agentmesh-mcp-publicdata/0.1"},
+        )
+    return _client
+
+
+async def _get_json(url: str, params: dict[str, Any]) -> Any:
+    response = await _http().get(url, params=params)
+    response.raise_for_status()
+    if len(response.content) > MAX_RESPONSE_BYTES:
+        raise httpx.HTTPError(
+            f"respuesta de {url} demasiado grande ({len(response.content)} bytes)"
+        )
+    return response.json()
 
 # Códigos de área de AEMET: 'esp' o el código numérico de la provincia.
 AEMET_AREA = re.compile(r"[A-Za-z]{2,4}|\d{2}")
@@ -45,10 +72,7 @@ async def geocode_city(name: str) -> dict[str, Any]:
     """Geocodifica una ciudad (Open-Meteo). Devuelve candidatos con lat/lon."""
     params = {"name": name, "count": 5, "language": "es", "format": "json"}
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-            response = await client.get(OPEN_METEO_GEO, params=params)
-            response.raise_for_status()
-            data = response.json()
+        data = await _get_json(OPEN_METEO_GEO, params)
     except httpx.HTTPError as exc:
         return {"error": f"geocoding no disponible: {exc}"}
     results = [
@@ -86,10 +110,7 @@ async def get_weather_forecast(lat: float, lon: float, days: int = 3) -> dict[st
         "timezone": "auto",
     }
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-            response = await client.get(OPEN_METEO_FORECAST, params=params)
-            response.raise_for_status()
-            data = response.json()
+        data = await _get_json(OPEN_METEO_FORECAST, params)
     except httpx.HTTPError as exc:
         return {"error": f"Open-Meteo no disponible: {exc}"}
     daily = data.get("daily") or {}
@@ -138,10 +159,7 @@ async def get_electricity_prices(date: str = "") -> dict[str, Any]:
         "time_trunc": "hour",
     }
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-            response = await client.get(REE_PRICES, params=params)
-            response.raise_for_status()
-            data = response.json()
+        data = await _get_json(REE_PRICES, params)
     except httpx.HTTPError as exc:
         return {"error": f"API de REE no disponible: {exc}"}
 
@@ -200,10 +218,7 @@ async def get_aemet_warnings(area: str = "esp") -> dict[str, Any]:
         }
     url = AEMET_WARNINGS.format(area=area)
     try:
-        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
-            response = await client.get(url, params={"api_key": api_key})
-            response.raise_for_status()
-            meta = response.json()
+        meta = await _get_json(url, {"api_key": api_key})
     except httpx.HTTPError as exc:
         return {"error": f"AEMET OpenData no disponible: {exc}"}
     return {

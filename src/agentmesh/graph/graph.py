@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.errors import GraphInterrupt
 from langgraph.graph import END, START, StateGraph
 
 from agentmesh.config import Settings, get_settings
@@ -218,11 +219,37 @@ async def build_graph(
             )
             token = set_current_budget(call_budget)
             try:
-                result = await agents[name].ainvoke({"messages": state["messages"]})
+                result = await agents[name].ainvoke({"messages": state.get("messages", [])})
+            except GraphInterrupt:
+                # El interrupt del HITL debe propagarse: no es un fallo.
+                raise
+            except Exception as exc:  # noqa: BLE001 — un agente caído no tumba el turno
+                logger.exception("El agente %s falló", name)
+                if audit is not None:
+                    audit.record(actor="graph", agent=name, tool="-", decision="error",
+                                 detail={"error": f"{type(exc).__name__}: {exc}"[:400]})
+                return {
+                    "messages": [AIMessage(content=(
+                        f"El agente '{name}' no pudo completar su parte "
+                        f"({type(exc).__name__}). Sigo con lo que tengo."
+                    ))],
+                    "routed_history": [name],
+                    "budget": {**budget, "tool_calls_used": call_budget.used},
+                }
             finally:
                 reset_current_budget(token)
-            previous = len(state.get("messages", []))
-            new_messages = result["messages"][previous:]
+
+            # Diferencia por id, no por posición: `create_agent` puede
+            # inyectar mensajes o resumir el historial, y entonces el corte
+            # por índice perdía o duplicaba mensajes.
+            previos = {
+                id(m) if getattr(m, "id", None) is None else m.id
+                for m in state.get("messages", [])
+            }
+            new_messages = [
+                m for m in result["messages"]
+                if (id(m) if getattr(m, "id", None) is None else m.id) not in previos
+            ]
             artifacts = [
                 {"tool": message.name or "tool", "content": str(message.content)[:4000]}
                 for message in new_messages
@@ -312,15 +339,21 @@ async def open_checkpointer(settings: Settings) -> AsyncIterator[Any]:
             yield saver
 
 
-async def build_default_graph(settings: Settings, checkpointer: Any) -> Any:
-    """Grafo de producción: tools MCP reales + LLM LiteLLM + auditoría."""
+async def build_default_graph(
+    settings: Settings, checkpointer: Any
+) -> tuple[Any, dict[str, list[str]]]:
+    """Grafo de producción: tools MCP reales + LLM LiteLLM + auditoría.
+
+    Devuelve también el inventario de tools por agente para que ``/health``
+    pueda decir si la plataforma está realmente operativa o solo arrancada.
+    """
     from agentmesh.graph.mcp_client import load_mcp_tools_by_agent  # lazy
     from agentmesh.llm import chat_model  # lazy
 
     audit = AuditLog(settings.audit_db)
     policy = PolicyEngine.from_yaml(settings.policies_path, audit=audit)
     tools_by_agent = await load_mcp_tools_by_agent(settings)
-    return await build_graph(
+    graph = await build_graph(
         settings=settings,
         llm=chat_model(settings),
         tools_by_agent=tools_by_agent,
@@ -328,3 +361,8 @@ async def build_default_graph(settings: Settings, checkpointer: Any) -> Any:
         audit=audit,
         checkpointer=checkpointer,
     )
+    inventario = {
+        agent: [t.name for t in policy.wrap_tools(agent, tools)]
+        for agent, tools in tools_by_agent.items()
+    }
+    return graph, inventario

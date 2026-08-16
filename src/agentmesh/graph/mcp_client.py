@@ -8,6 +8,7 @@ capacidad nueva = levantar otro servidor MCP y declararlo aquí y en
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
@@ -33,11 +34,19 @@ def server_urls(settings: Settings) -> dict[str, str]:
     }
 
 
-async def load_mcp_tools_by_agent(settings: Settings) -> dict[str, list[Any]]:
+async def load_mcp_tools_by_agent(
+    settings: Settings, *, retries: int = 5, backoff_s: float = 2.0
+) -> dict[str, list[Any]]:
     """Conecta con los servidores y devuelve ``{agente: [tools LangChain]}``.
 
-    Si un servidor no responde, se registra y su agente queda sin tools
-    (el policy engine ya garantiza que ningún otro agente las herede).
+    Se reintenta con backoff: el ``depends_on`` del compose garantiza que
+    los contenedores MCP han arrancado, no que estén sirviendo. Sin
+    reintentos, perder la carrera dejaba a ese agente sin tools **para
+    siempre**, con un único WARNING y un ``/health`` que seguía diciendo
+    que todo estaba listo.
+
+    Si aun así un servidor no responde, su agente queda sin tools (el
+    policy engine ya garantiza que ningún otro las herede).
     """
     from langchain_mcp_adapters.client import MultiServerMCPClient  # lazy
 
@@ -49,10 +58,23 @@ async def load_mcp_tools_by_agent(settings: Settings) -> dict[str, list[Any]]:
 
     tools_by_agent: dict[str, list[Any]] = {agent: [] for agent in SERVER_TO_AGENT.values()}
     for server, agent in SERVER_TO_AGENT.items():
-        try:
-            tools = await client.get_tools(server_name=server)
-        except Exception as exc:  # noqa: BLE001 — un server caído no tumba la app
-            logger.warning("MCP %s no disponible: %s", server, exc)
+        tools = None
+        for intento in range(1, retries + 1):
+            try:
+                tools = await client.get_tools(server_name=server)
+                break
+            except Exception as exc:  # noqa: BLE001 — un server caído no tumba la app
+                if intento == retries:
+                    logger.warning(
+                        "MCP %s no disponible tras %d intentos: %s", server, retries, exc
+                    )
+                else:
+                    logger.info(
+                        "MCP %s aún no responde (intento %d/%d): %s",
+                        server, intento, retries, exc,
+                    )
+                    await asyncio.sleep(backoff_s * intento)
+        if tools is None:
             continue
         # Cada tool queda marcada con el servidor del que viene: el policy
         # engine casa la allowlist contra (servidor, tool). Si no, un

@@ -18,6 +18,7 @@ un grafo falso en tests (sin MCP, sin LLM, sin red).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
@@ -72,6 +73,7 @@ def create_app(
     async def lifespan(app: FastAPI):
         stack = AsyncExitStack()
         graph = None
+        tools_by_agent: dict[str, list[str]] = {}
         if graph_provider is not None:
             graph = await graph_provider()
         else:
@@ -82,15 +84,25 @@ def create_app(
                 )
 
                 checkpointer = await stack.enter_async_context(open_checkpointer(settings))
-                graph = await build_default_graph(settings, checkpointer)
+                graph, tools_by_agent = await build_default_graph(settings, checkpointer)
+                if vacios := [a for a, t in tools_by_agent.items() if not t]:
+                    logger.warning(
+                        "Agentes sin ninguna tool (¿servidores MCP caídos?): %s",
+                        ", ".join(vacios),
+                    )
             except Exception:  # noqa: BLE001 — la API arranca degradada
                 logger.exception("No se pudo construir el grafo; /chat devolverá 503")
         app.state.graph = graph
+        app.state.tools_by_agent = tools_by_agent
         app.state.registry = registry
         app.state.settings = settings
         try:
             yield
         finally:
+            # Cancelar lo que siga corriendo ANTES de cerrar el checkpointer:
+            # si no, una task en vuelo escribe sobre una conexión ya cerrada.
+            for thread_id in registry.active_threads():
+                registry.cancel(thread_id)
             await stack.aclose()
 
     app = FastAPI(
@@ -106,12 +118,50 @@ def create_app(
             raise HTTPException(503, "El grafo no está disponible (¿servidores MCP caídos?)")
         return graph
 
+    def _exigir_libre(thread_id: str) -> None:
+        """Impide dos ejecuciones simultáneas sobre el mismo ``thread_id``.
+
+        ``/chat`` ya lo comprobaba, pero ``/approve`` y ``/resume`` no: dos
+        ``ainvoke`` a la vez entrelazan las escrituras del checkpointer.
+        """
+        if registry.is_running(thread_id):
+            raise HTTPException(409, f"la sesión {thread_id} ya tiene una ejecución en curso")
+
+    async def _ejecutar(thread_id: str, graph_input: Any) -> dict[str, Any]:
+        """Lanza el grafo registrando la task y devuelve texto final e interrupt."""
+        task = asyncio.create_task(graph_input[0].ainvoke(graph_input[1], _config_for(thread_id)))
+        registry.register(thread_id, task)
+        result = await task
+        final = ""
+        for message in reversed(result.get("messages", [])):
+            if type(message).__name__ == "AIMessage" and isinstance(message.content, str):
+                final = message.content
+                break
+        # Un turno puede encadenar interrupts (aclaración -> aprobación).
+        # Devolverlo permite a la UI saber que sigue pausado en vez de
+        # pintar el turno como terminado.
+        interrupts = result.get("__interrupt__") or ()
+        pendiente = None
+        for intr in interrupts:
+            valor = getattr(intr, "value", None)
+            pendiente = valor if isinstance(valor, dict) else {"value": str(valor)}
+            break
+        return {"final": final, "pending_interrupt": pendiente}
+
     # ------------------------------------------------------------------
     @app.get("/health")
     async def health(request: Request) -> dict[str, Any]:
+        graph = request.app.state.graph
+        # Un grafo construido no significa un grafo útil: si los servidores
+        # MCP no respondieron al arrancar, los agentes se quedan sin tools
+        # para siempre y `graph_ready: true` era engañoso.
+        tools = getattr(request.app.state, "tools_by_agent", None) or {}
+        sin_tools = [agent for agent, names in tools.items() if not names]
         return {
-            "status": "ok",
-            "graph_ready": request.app.state.graph is not None,
+            "status": "ok" if graph is not None and not sin_tools else "degraded",
+            "graph_ready": graph is not None,
+            "tools_por_agente": {agent: len(names) for agent, names in tools.items()},
+            "agentes_sin_tools": sin_tools,
             "version": app.version,
         }
 
@@ -122,7 +172,9 @@ def create_app(
         thread_id = payload.thread_id or uuid4().hex[:12]
         if registry.is_running(thread_id):
             raise HTTPException(409, f"la sesión {thread_id} ya tiene una ejecución en curso")
-        queue: asyncio.Queue[dict[str, str] | None] = asyncio.Queue()
+        # Cola acotada: si el cliente deja de consumir, `pump` se frena en el
+        # `put` en vez de acumular el turno entero en memoria.
+        queue: asyncio.Queue[dict[str, str] | None] = asyncio.Queue(maxsize=256)
 
         async def pump() -> None:
             graph_input = {"messages": [("user", payload.message)]}
@@ -130,41 +182,58 @@ def create_app(
                 async for event in stream_graph_events(graph, graph_input, _config_for(thread_id)):
                     await queue.put(event)
             except asyncio.CancelledError:
-                queue.put_nowait(sse_event("cancelled", {"thread_id": thread_id}))
+                with contextlib.suppress(asyncio.QueueFull):
+                    queue.put_nowait(sse_event("cancelled", {"thread_id": thread_id}))
                 raise
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Error ejecutando el grafo")
-                queue.put_nowait(sse_event("error", {"detail": str(exc)}))
+                with contextlib.suppress(asyncio.QueueFull):
+                    queue.put_nowait(sse_event("error", {"detail": str(exc)}))
             finally:
-                queue.put_nowait(None)
+                with contextlib.suppress(asyncio.QueueFull):
+                    queue.put_nowait(None)
 
         task = asyncio.create_task(pump())
         registry.register(thread_id, task)
 
         async def generator():
-            yield sse_event("session", {"thread_id": thread_id})
-            while True:
-                item = await queue.get()
-                if item is None:
-                    break
-                yield item
+            try:
+                yield sse_event("session", {"thread_id": thread_id})
+                while True:
+                    item = await queue.get()
+                    if item is None:
+                        break
+                    yield item
+            finally:
+                # El cliente se fue (o cerramos): cancelar la ejecución en
+                # curso. Antes seguía corriendo el grafo entero contra una
+                # cola que ya nadie drenaba.
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
 
         return EventSourceResponse(generator())
 
     # ------------------------------------------------------------------
     @app.get("/sessions")
-    async def sessions(request: Request) -> list[SessionSummary]:
+    async def sessions(request: Request, limit: int = 50) -> list[SessionSummary]:
         graph = _graph(request)
         checkpointer = getattr(graph, "checkpointer", None)
         thread_ids: list[str] = []
         if checkpointer is not None:
             try:
                 seen: set[str] = set()
+                # `alist(None)` recorre TODOS los checkpoints de TODOS los
+                # super-pasos de TODOS los hilos, y la UI lo llama en cada
+                # rerun. Se corta en cuanto hay sesiones distintas de sobra.
                 async for checkpoint in checkpointer.alist(None):
                     thread_id = checkpoint.config.get("configurable", {}).get("thread_id")
                     if thread_id and thread_id not in seen:
                         seen.add(thread_id)
                         thread_ids.append(thread_id)
+                        if len(thread_ids) >= max(1, min(limit, 500)):
+                            break
             except Exception:  # noqa: BLE001
                 logger.exception("No se pudieron listar sesiones del checkpointer")
         return [
@@ -228,21 +297,13 @@ def create_app(
 
         from langgraph.types import Command  # lazy
 
-        task = asyncio.create_task(
-            graph.ainvoke(Command(resume=resume), _config_for(thread_id))
-        )
-        registry.register(thread_id, task)
-        result = await task
-        final = ""
-        for message in reversed(result.get("messages", [])):
-            if type(message).__name__ == "AIMessage" and isinstance(message.content, str):
-                final = message.content
-                break
+        _exigir_libre(thread_id)
+        salida = await _ejecutar(thread_id, (graph, Command(resume=resume)))
         return {
             "thread_id": thread_id,
             "approved": payload.approved,
             "token_issued": payload.approved,
-            "final": final,
+            **salida,
         }
 
     # ------------------------------------------------------------------
@@ -271,15 +332,9 @@ def create_app(
         else:
             raise HTTPException(409, "no hay nada que reanudar en esta sesión")
 
-        task = asyncio.create_task(graph.ainvoke(graph_input, _config_for(thread_id)))
-        registry.register(thread_id, task)
-        result = await task
-        final = ""
-        for message in reversed(result.get("messages", [])):
-            if type(message).__name__ == "AIMessage" and isinstance(message.content, str):
-                final = message.content
-                break
-        return {"thread_id": thread_id, "resumed": True, "final": final}
+        _exigir_libre(thread_id)
+        salida = await _ejecutar(thread_id, (graph, graph_input))
+        return {"thread_id": thread_id, "resumed": True, **salida}
 
     return app
 

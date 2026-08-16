@@ -15,7 +15,9 @@ El LLM propone; esta política dispone.
 
 from __future__ import annotations
 
+import asyncio
 import fnmatch
+import logging
 from collections.abc import Awaitable, Callable, Iterator
 from contextvars import ContextVar
 from email.utils import getaddresses
@@ -29,6 +31,8 @@ from pydantic import BaseModel, Field
 from agentmesh.guardrails.audit import AuditLog
 from agentmesh.guardrails.input_filter import wrap_external_content
 from agentmesh.guardrails.output_filter import redact
+
+logger = logging.getLogger(__name__)
 
 
 class PolicyViolation(Exception):
@@ -50,6 +54,8 @@ class Limits(BaseModel):
     # Tope del texto que una tool puede devolver al bucle ReAct. Sin él, un
     # ``extract_text`` de 10 MB entra entero en el contexto del LLM.
     max_result_chars: int = 20000
+    # Sin timeout, una tool colgada bloqueaba el turno indefinidamente.
+    tool_timeout_s: float = 240.0
 
 
 class AgentPolicy(BaseModel):
@@ -72,6 +78,8 @@ class ToolPolicy(BaseModel):
     max_size_mb: float | None = None
     max_arg_chars: int | None = None
     wrap_output_as_external: bool = False
+    #: Timeout específico de la tool (segundos). Sin él se usa el general.
+    timeout_s: float | None = None
 
 
 class PolicyConfig(BaseModel):
@@ -253,6 +261,7 @@ class PolicyEngine:
         policy = self.tool_policy(tool.name)
 
         max_result = self.config.defaults.max_result_chars
+        timeout = policy.timeout_s or self.config.defaults.tool_timeout_s
 
         async def guarded(**kwargs: Any) -> Any:
             try:
@@ -287,7 +296,25 @@ class PolicyEngine:
                 # replantear; la acción NUNCA se ejecuta.
                 return f"PolicyViolation: {exc}"
 
-            result = await tool.ainvoke(kwargs)
+            # La ejecución va DENTRO del try/except: si la tool lanzaba,
+            # la excepción escapaba, mataba el nodo del agente y reventaba
+            # el turno entero sin dejar ni rastro en la auditoría.
+            try:
+                result = await asyncio.wait_for(tool.ainvoke(kwargs), timeout=timeout)
+            except TimeoutError:
+                self._audit(agent, tool.name, "error", {"motivo": f"timeout de {timeout}s"})
+                return (
+                    f"La tool '{tool.name}' no respondió en {timeout} s. "
+                    "Continúa sin ese dato o inténtalo de otra forma."
+                )
+            except Exception as exc:  # noqa: BLE001 — se devuelve como observación
+                self._audit(agent, tool.name, "error",
+                            {"error": f"{type(exc).__name__}: {exc}"[:400]})
+                logger.warning("La tool %s falló: %s", tool.name, exc)
+                return (
+                    f"La tool '{tool.name}' falló ({type(exc).__name__}: {exc}). "
+                    "No des el dato por obtenido."
+                )
             self._audit(agent, tool.name, "allow",
                         {"args": _preview(kwargs), "result": _preview(result)})
             result = _truncate_result(result, max_result, tool.name)
@@ -298,6 +325,15 @@ class PolicyEngine:
         return guarded
 
     def _audit(self, agent: str, tool: str, decision: str, detail: dict[str, Any]) -> None:
+        """Registra un evento de forma síncrona y ordenada.
+
+        ``AuditLog.record`` bloquea el event loop unos milisegundos por
+        llamada. Se mantiene así a propósito: descargarlo a un hilo sin
+        esperarlo haría que el orden de la cadena dependiera del
+        planificador, y una traza de auditoría con orden no determinista
+        vale menos que esos milisegundos. Quien necesite no bloquear tiene
+        ``AuditLog.arecord`` y debe esperarlo.
+        """
         if self.audit is not None:
             self.audit.record(actor="graph", agent=agent, tool=tool,
                               decision=decision, detail=detail)

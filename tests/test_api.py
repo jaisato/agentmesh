@@ -65,6 +65,9 @@ class FakeRegistry:
 
     def cancel(self, thread_id):
         if thread_id in self.running:
+            # Como el registry real: una vez cancelada deja de estar viva,
+            # así el apagado del lifespan no vuelve a cancelarla.
+            self.running.discard(thread_id)
             self.cancelled.append(thread_id)
             return True
         return False
@@ -201,3 +204,49 @@ def test_history_mapea_roles_e_interrupt():
 def test_sessions_vacio_sin_checkpointer():
     with make_client(FakeGraph()) as client:
         assert client.get("/sessions").json() == []
+
+
+def test_health_avisa_de_agentes_sin_tools():
+    """`graph_ready: true` con los agentes vacíos era engañoso.
+
+    Si los servidores MCP no respondían al arrancar, la plataforma quedaba
+    inservible pero se declaraba sana.
+    """
+    with make_client(FakeGraph()) as client:
+        app = client.app
+        app.state.tools_by_agent = {"datos": ["geocode_city"], "comunicaciones": []}
+        data = client.get("/health").json()
+    assert data["status"] == "degraded"
+    assert data["agentes_sin_tools"] == ["comunicaciones"]
+    assert data["tools_por_agente"] == {"datos": 1, "comunicaciones": 0}
+
+
+def test_approve_rechaza_si_ya_hay_una_ejecucion_en_curso():
+    """Dos `ainvoke` a la vez sobre un thread entrelazan los checkpoints."""
+    graph = FakeGraph(snap=snapshot(interrupt=APPROVAL_INTERRUPT, next_nodes=("comunicaciones",)))
+    registry = FakeRegistry(running={"t1"})
+    with make_client(graph, registry) as client:
+        assert client.post("/sessions/t1/approve", json={"approved": True}).status_code == 409
+        assert client.post("/sessions/t1/resume", json={}).status_code == 409
+
+
+def test_approve_informa_de_un_interrupt_encadenado():
+    """Un turno puede pausarse otra vez (aclaración -> aprobación).
+
+    Sin exponerlo, la UI pintaba el turno como terminado mientras el grafo
+    seguía esperando al humano.
+    """
+    class GraphQueVuelveAPausar(FakeGraph):
+        async def ainvoke(self, graph_input, config):
+            self.last_invoke_input = graph_input
+            return {
+                "messages": [],
+                "__interrupt__": (
+                    SimpleNamespace(value={"type": "clarify", "question": "¿cuál?"}),
+                ),
+            }
+
+    graph = GraphQueVuelveAPausar(snap=snapshot(interrupt=APPROVAL_INTERRUPT, next_nodes=("x",)))
+    with make_client(graph) as client:
+        body = client.post("/sessions/t1/approve", json={"approved": True}).json()
+    assert body["pending_interrupt"]["type"] == "clarify"

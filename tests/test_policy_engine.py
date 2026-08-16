@@ -291,6 +291,42 @@ async def test_la_auditoria_no_guarda_el_token_ni_pii_en_claro(policies_path, au
     assert "[EMAIL-REDACTADO]" in registrado
 
 
+async def test_una_tool_que_revienta_no_tumba_el_turno(policies_path, audit):
+    """La ejecución estaba FUERA del try: la excepción mataba el nodo entero."""
+    engine = PolicyEngine.from_yaml(policies_path, audit=audit)
+
+    async def explota(lat: float = 0.0, lon: float = 0.0) -> str:
+        raise RuntimeError("el servidor MCP se cayó a mitad")
+
+    tool = StructuredTool.from_function(
+        coroutine=explota, name="get_weather_forecast", description="previsión"
+    )
+    [wrapped] = engine.wrap_tools("datos", [tool])
+    result = await wrapped.ainvoke({"lat": 39.4, "lon": -0.4})
+
+    assert "falló" in result
+    assert "RuntimeError" in result
+    assert "error" in [e["decision"] for e in audit.entries()]
+
+
+async def test_una_tool_colgada_se_corta_por_timeout(policies_path):
+    import asyncio as _asyncio
+
+    engine = PolicyEngine.from_yaml(policies_path)
+    engine.config.defaults.tool_timeout_s = 0.05
+
+    async def se_cuelga(lat: float = 0.0, lon: float = 0.0) -> str:
+        await _asyncio.sleep(10)
+        return "nunca"
+
+    tool = StructuredTool.from_function(
+        coroutine=se_cuelga, name="get_weather_forecast", description="previsión"
+    )
+    [wrapped] = engine.wrap_tools("datos", [tool])
+    result = await wrapped.ainvoke({"lat": 39.4, "lon": -0.4})
+    assert "no respondió" in result
+
+
 async def test_approval_rechazada_no_ejecuta(engine):
     calls: list = []
     [wrapped] = engine.wrap_tools(

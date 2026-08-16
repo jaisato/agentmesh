@@ -350,9 +350,42 @@ def run_static_analysis(path: str) -> dict[str, Any]:
     }
 
 
+#: Último análisis por ruta: (huella del árbol, resultado).
+_ANALYSIS_CACHE: dict[str, tuple[tuple[int, float], dict[str, Any]]] = {}
+
+
+def _tree_fingerprint(root: Path) -> tuple[int, float]:
+    """Número de ficheros y mtime más reciente: basta para invalidar."""
+    ficheros = _safe_files(root, limit=10_000)
+    return len(ficheros), max((f.stat().st_mtime for f in ficheros), default=0.0)
+
+
+def _cached_analysis(path: str) -> dict[str, Any]:
+    try:
+        root = _safe_repo_path(path)
+    except ValueError as exc:
+        return {"error": str(exc)}
+    if not root.is_dir():
+        return {"error": f"no existe el directorio {root}"}
+    huella = _tree_fingerprint(root)
+    cacheado = _ANALYSIS_CACHE.get(str(root))
+    if cacheado and cacheado[0] == huella:
+        return cacheado[1]
+    resultado = run_static_analysis(path)
+    if "error" not in resultado:
+        _ANALYSIS_CACHE[str(root)] = (huella, resultado)
+    return resultado
+
+
 def propose_fixes(path: str, max_items: int = 10) -> dict[str, Any]:
-    """Prioriza hallazgos para que el LLM del agente redacte propuestas."""
-    analysis = run_static_analysis(path)
+    """Prioriza hallazgos para que el LLM del agente redacte propuestas.
+
+    Reutiliza el último análisis del mismo repo si no ha cambiado: volver a
+    lanzar ruff+bandit+radon desde cero duplicaba un trabajo que puede
+    costar minutos, y el flujo normal del agente es analizar y luego pedir
+    propuestas.
+    """
+    analysis = _cached_analysis(path)
     if "error" in analysis:
         return analysis
     ordered = sorted(
