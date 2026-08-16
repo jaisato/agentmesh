@@ -1,0 +1,16 @@
+[project]
+name = "agentmesh-mcp-code"
+version = "0.1.0"
+description = "Servidor MCP de clonado acotado y análisis estático"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp==1.29.0",
+]
+
+[project.optional-dependencies]
+analyzers = ["ruff==0.16.1", "bandit>=1.8", "radon>=6.0"]
+dev = ["pytest==9.1.1", "pytest-asyncio==1.4.0", "ruff==0.16.1"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

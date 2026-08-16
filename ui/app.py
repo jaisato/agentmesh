@@ -1,0 +1,241 @@
+"""UI Streamlit de AgentMesh.
+
+Chat con streaming SSE contra la API (puerto 8030), selector de
+sesiones persistidas, aprobación de emails con borrador editable,
+cancelación y reanudación, e indicador del agente/tool activo.
+
+Ejecución: ``streamlit run ui/app.py`` (o servicio ``ui`` del compose).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from typing import Any
+
+import httpx
+import streamlit as st
+
+API_URL = os.getenv("AM_API_URL", "http://localhost:8030")
+
+st.set_page_config(page_title="AgentMesh", page_icon="🕸️", layout="wide")
+
+
+# ----------------------------------------------------------------------
+# Utilidades API
+# ----------------------------------------------------------------------
+def api_get(path: str) -> Any:
+    response = httpx.get(f"{API_URL}{path}", timeout=30)
+    response.raise_for_status()
+    return response.json()
+
+
+def api_post(path: str, payload: dict[str, Any] | None = None) -> Any:
+    response = httpx.post(f"{API_URL}{path}", json=payload or {}, timeout=300)
+    response.raise_for_status()
+    return response.json()
+
+
+def iter_sse(message: str, thread_id: str | None):
+    """Streamea /chat y va cediendo eventos (event, data) ya parseados."""
+    payload: dict[str, Any] = {"message": message}
+    if thread_id:
+        payload["thread_id"] = thread_id
+    with httpx.stream(
+        "POST", f"{API_URL}/chat", json=payload, timeout=httpx.Timeout(300, connect=10)
+    ) as response:
+        response.raise_for_status()
+        event = ""
+        for line in response.iter_lines():
+            if line.startswith("event:"):
+                event = line.split(":", 1)[1].strip()
+            elif line.startswith("data:"):
+                raw = line.split(":", 1)[1].strip()
+                try:
+                    data = json.loads(raw) if raw else {}
+                except json.JSONDecodeError:
+                    data = {"raw": raw}
+                yield event, data
+
+
+# ----------------------------------------------------------------------
+# Estado de la sesión Streamlit
+# ----------------------------------------------------------------------
+state = st.session_state
+state.setdefault("thread_id", None)
+state.setdefault("history", [])
+state.setdefault("pending_approval", None)
+state.setdefault("pending_clarify", None)
+
+
+def load_history(thread_id: str) -> None:
+    data = api_get(f"/sessions/{thread_id}/history")
+    state.history = [
+        {"role": m["role"], "content": m["content"], "tool": m.get("tool")}
+        for m in data["messages"]
+        if m["role"] in ("user", "assistant")
+    ]
+    interrupt = data.get("pending_interrupt") or {}
+    state.pending_approval = interrupt if interrupt.get("type") == "approval" else None
+    state.pending_clarify = interrupt if interrupt.get("type") == "clarify" else None
+
+
+# ----------------------------------------------------------------------
+# Sidebar: sesiones y controles
+# ----------------------------------------------------------------------
+with st.sidebar:
+    st.title("🕸️ AgentMesh")
+    st.caption("Multiagente LangGraph + MCP con HITL")
+
+    try:
+        health = api_get("/health")
+        ready = health.get("graph_ready", False)
+        st.success("API conectada" + ("" if ready else " (grafo no listo)"))
+    except httpx.HTTPError:
+        st.error(f"API no disponible en {API_URL}")
+        st.stop()
+
+    if st.button("➕ Nueva sesión", width="stretch"):
+        state.thread_id = None
+        state.history = []
+        state.pending_approval = None
+        state.pending_clarify = None
+        st.rerun()
+
+    st.subheader("Sesiones")
+    try:
+        sessions = api_get("/sessions")
+    except httpx.HTTPError:
+        sessions = []
+    for session in sessions[:20]:
+        tid = session["thread_id"]
+        label = f"{'▶ ' if session.get('running') else ''}{tid}"
+        if st.button(label, key=f"sess-{tid}", width="stretch"):
+            state.thread_id = tid
+            load_history(tid)
+            st.rerun()
+
+    st.divider()
+    col_cancel, col_resume = st.columns(2)
+    if col_cancel.button("⏹ Cancelar", width="stretch", disabled=not state.thread_id):
+        try:
+            api_post(f"/sessions/{state.thread_id}/cancel")
+            st.toast("Ejecución cancelada; el estado queda en el último checkpoint.")
+        except httpx.HTTPStatusError as exc:
+            st.toast(f"Nada que cancelar ({exc.response.status_code})")
+    if col_resume.button("⏵ Reanudar", width="stretch", disabled=not state.thread_id):
+        try:
+            result = api_post(f"/sessions/{state.thread_id}/resume", {})
+            if result.get("final"):
+                state.history.append({"role": "assistant", "content": result["final"]})
+            st.toast("Sesión reanudada")
+            load_history(state.thread_id)
+            st.rerun()
+        except httpx.HTTPStatusError as exc:
+            st.toast(f"No se pudo reanudar: {exc.response.json().get('detail', exc)}")
+
+
+# ----------------------------------------------------------------------
+# Zona principal: historial + aprobaciones + chat
+# ----------------------------------------------------------------------
+st.header("Chat")
+if state.thread_id:
+    st.caption(f"Sesión: `{state.thread_id}`")
+
+for message in state.history:
+    with st.chat_message(message["role"]):
+        st.markdown(message["content"])
+
+# --- Aprobación pendiente: borrador editable -------------------------
+if state.pending_approval:
+    payload = state.pending_approval
+    args = payload.get("args", {})
+    with st.container(border=True):
+        st.subheader("✋ Aprobación requerida")
+        st.write(payload.get("mensaje", f"La tool '{payload.get('tool')}' requiere aprobación."))
+        to = st.text_input("Para", value=str(args.get("to", "")), key="appr-to")
+        subject = st.text_input("Asunto", value=str(args.get("subject", "")), key="appr-subject")
+        body = st.text_area("Cuerpo", value=str(args.get("body", "")), height=180, key="appr-body")
+        col_ok, col_no = st.columns(2)
+        if col_ok.button("✅ Aprobar y enviar", type="primary", width="stretch"):
+            edits = {}
+            if to and to != args.get("to"):
+                edits["to"] = to
+            if subject and subject != args.get("subject"):
+                edits["subject"] = subject
+            if body and body != args.get("body"):
+                edits["body"] = body
+            result = api_post(
+                f"/sessions/{state.thread_id}/approve",
+                {"approved": True, "edits": edits or None},
+            )
+            if result.get("final"):
+                state.history.append({"role": "assistant", "content": result["final"]})
+            state.pending_approval = None
+            st.rerun()
+        if col_no.button("❌ Rechazar", width="stretch"):
+            result = api_post(f"/sessions/{state.thread_id}/approve", {"approved": False})
+            if result.get("final"):
+                state.history.append({"role": "assistant", "content": result["final"]})
+            state.pending_approval = None
+            st.rerun()
+
+# --- Aclaración pendiente --------------------------------------------
+if state.pending_clarify:
+    with st.container(border=True):
+        st.subheader("❓ El asistente necesita una aclaración")
+        st.write(state.pending_clarify.get("question", ""))
+        answer = st.text_input("Tu respuesta", key="clarify-answer")
+        if st.button("Responder", type="primary") and answer:
+            result = api_post(f"/sessions/{state.thread_id}/resume", {"answer": answer})
+            if result.get("final"):
+                state.history.append({"role": "assistant", "content": result["final"]})
+            state.pending_clarify = None
+            load_history(state.thread_id)
+            st.rerun()
+
+# --- Entrada de chat con streaming -----------------------------------
+prompt = st.chat_input("Escribe tu petición (p. ej. el guion de demo del README)…")
+if prompt:
+    state.history.append({"role": "user", "content": prompt})
+    with st.chat_message("user"):
+        st.markdown(prompt)
+
+    with st.chat_message("assistant"):
+        status = st.status("Supervisando…", expanded=False)
+        placeholder = st.empty()
+        streamed = ""
+        final_text = ""
+        interrupted = False
+        try:
+            for event, data in iter_sse(prompt, state.thread_id):
+                if event == "session":
+                    state.thread_id = data.get("thread_id")
+                elif event == "node":
+                    status.update(label=f"Nodo activo: **{data.get('node')}**")
+                elif event == "tool_call":
+                    status.write(f"🔧 Tool: `{data.get('tool')}` args={data.get('args')}")
+                elif event == "tool_result":
+                    status.write(f"📦 Resultado de `{data.get('tool')}` recibido")
+                elif event == "token":
+                    streamed += data.get("content", "")
+                    placeholder.markdown(streamed + "▌")
+                elif event == "interrupt":
+                    interrupted = True
+                    if data.get("type") == "approval":
+                        state.pending_approval = data
+                    elif data.get("type") == "clarify":
+                        state.pending_clarify = data
+                elif event == "done":
+                    final_text = data.get("final") or streamed
+                elif event in ("error", "cancelled"):
+                    final_text = f"⚠️ {event}: {data.get('detail', data)}"
+        except httpx.HTTPError as exc:
+            final_text = f"⚠️ Error de conexión con la API: {exc}"
+
+        status.update(label="Turno completado", state="complete")
+        if interrupted and not final_text:
+            final_text = "⏸️ Ejecución pausada: revisa la aprobación/aclaración pendiente."
+        placeholder.markdown(final_text or streamed or "(sin respuesta)")
+        state.history.append({"role": "assistant", "content": final_text or streamed})
+    st.rerun()

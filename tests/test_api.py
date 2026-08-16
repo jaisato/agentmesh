@@ -1,0 +1,193 @@
+"""API FastAPI con grafo mockeado y registry falso (sin MCP, sin LLM)."""
+
+import json
+from types import SimpleNamespace
+
+from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, ToolMessage
+
+from agentmesh.api.app import create_app
+from agentmesh.api.tokens import verify_approval_token
+from agentmesh.config import Settings
+
+SECRET = "secreto-api-test"
+
+APPROVAL_INTERRUPT = {
+    "type": "approval",
+    "tool": "send_email",
+    "args": {"draft_id": "d-1", "to": "equipo@example.com", "subject": "S", "body": "B"},
+}
+
+
+def snapshot(messages=None, interrupt=None, next_nodes=()):
+    tasks = []
+    if interrupt is not None:
+        tasks.append(SimpleNamespace(interrupts=[SimpleNamespace(value=interrupt)]))
+    return SimpleNamespace(values={"messages": messages or []}, tasks=tasks, next=next_nodes)
+
+
+class FakeGraph:
+    """Duck-type mínimo de CompiledStateGraph para la API."""
+
+    def __init__(self, snap=None):
+        self.checkpointer = None
+        self.snap = snap or snapshot()
+        self.last_invoke_input = None
+
+    async def astream(self, graph_input, config, stream_mode=None):
+        yield ("updates", {"supervisor": {"route": "comunicaciones"}})
+        yield ("messages", (AIMessageChunk(content="Redactando"),
+                            {"langgraph_node": "comunicaciones"}))
+        yield ("updates", {"comunicaciones": {"messages": [
+            AIMessage(content="", tool_calls=[{
+                "name": "draft_email", "id": "c1", "type": "tool_call",
+                "args": {"to": "equipo@example.com"},
+            }]),
+            ToolMessage(content="draft_id=d-1", tool_call_id="c1", name="draft_email"),
+        ]}})
+        yield ("updates", {"__interrupt__": (SimpleNamespace(value=APPROVAL_INTERRUPT),)})
+
+    async def aget_state(self, config):
+        return self.snap
+
+    async def ainvoke(self, graph_input, config):
+        self.last_invoke_input = graph_input
+        return {"messages": [AIMessage(content="turno completado tras reanudar")]}
+
+
+class FakeRegistry:
+    def __init__(self, running=()):
+        self.running = set(running)
+        self.cancelled = []
+
+    def register(self, thread_id, task):
+        pass
+
+    def cancel(self, thread_id):
+        if thread_id in self.running:
+            self.cancelled.append(thread_id)
+            return True
+        return False
+
+    def is_running(self, thread_id):
+        return thread_id in self.running
+
+    def active_threads(self):
+        return list(self.running)
+
+
+def make_client(graph, registry=None):
+    async def provider():
+        return graph
+
+    app = create_app(
+        graph_provider=provider,
+        registry=registry or FakeRegistry(),
+        settings=Settings(approval_secret=SECRET),
+    )
+    return TestClient(app)
+
+
+def parse_sse(lines):
+    events = []
+    current = None
+    for line in lines:
+        if line.startswith("event:"):
+            current = line.split(":", 1)[1].strip()
+        elif line.startswith("data:") and current:
+            events.append((current, json.loads(line.split(":", 1)[1].strip() or "{}")))
+    return events
+
+
+def test_health():
+    with make_client(FakeGraph()) as client:
+        data = client.get("/health").json()
+        assert data["status"] == "ok"
+        assert data["graph_ready"] is True
+
+
+def test_chat_streamea_eventos_tipados():
+    with make_client(FakeGraph()) as client:
+        with client.stream("POST", "/chat", json={"message": "redacta un email"}) as response:
+            assert response.status_code == 200
+            events = parse_sse(response.iter_lines())
+    names = [name for name, _ in events]
+    assert names[0] == "session"
+    for expected in ("node", "token", "tool_call", "tool_result", "interrupt", "done"):
+        assert expected in names, f"falta evento {expected} en {names}"
+    done = dict(events)["done"]
+    assert done["interrupted"] is True
+    interrupt = dict(events)["interrupt"]
+    assert interrupt["tool"] == "send_email"
+
+
+def test_approve_emite_token_hmac_valido_y_reanuda():
+    graph = FakeGraph(snap=snapshot(interrupt=APPROVAL_INTERRUPT, next_nodes=("comunicaciones",)))
+    with make_client(graph) as client:
+        response = client.post(
+            "/sessions/t1/approve", json={"approved": True, "edits": {"subject": "Nuevo"}}
+        )
+        assert response.status_code == 200
+        body = response.json()
+        assert body["token_issued"] is True
+        assert "reanudar" in body["final"]
+
+    command = graph.last_invoke_input
+    resume = command.resume
+    assert resume["approved"] is True
+    assert resume["edits"] == {"subject": "Nuevo"}
+    assert verify_approval_token(resume["approval_token"], "d-1", SECRET)
+
+
+def test_approve_sin_interrupt_pendiente_409():
+    with make_client(FakeGraph(snap=snapshot())) as client:
+        assert client.post("/sessions/t1/approve", json={}).status_code == 409
+
+
+def test_cancel_con_registry_falso():
+    registry = FakeRegistry(running={"t-activo"})
+    with make_client(FakeGraph(), registry) as client:
+        assert client.post("/sessions/t-activo/cancel").json()["cancelled"] is True
+        assert client.post("/sessions/t-parado/cancel").status_code == 404
+    assert registry.cancelled == ["t-activo"]
+
+
+def test_resume_aclaracion_pendiente():
+    clarify = {"type": "clarify", "question": "¿qué ciudad?"}
+    graph = FakeGraph(snap=snapshot(interrupt=clarify, next_nodes=("clarify",)))
+    with make_client(graph) as client:
+        response = client.post("/sessions/t1/resume", json={"answer": "Valencia"})
+        assert response.status_code == 200
+    assert graph.last_invoke_input.resume == {"answer": "Valencia"}
+
+
+def test_resume_sin_nada_pendiente_409():
+    with make_client(FakeGraph(snap=snapshot())) as client:
+        assert client.post("/sessions/t1/resume", json={}).status_code == 409
+
+
+def test_resume_con_aprobacion_pendiente_redirige_a_approve():
+    graph = FakeGraph(snap=snapshot(interrupt=APPROVAL_INTERRUPT, next_nodes=("x",)))
+    with make_client(graph) as client:
+        response = client.post("/sessions/t1/resume", json={})
+        assert response.status_code == 409
+        assert "approve" in response.json()["detail"]
+
+
+def test_history_mapea_roles_e_interrupt():
+    messages = [
+        HumanMessage(content="redacta un email"),
+        AIMessage(content="voy a ello"),
+        ToolMessage(content="draft_id=d-1", tool_call_id="c1", name="draft_email"),
+    ]
+    graph = FakeGraph(snap=snapshot(messages=messages, interrupt=APPROVAL_INTERRUPT))
+    with make_client(graph) as client:
+        data = client.get("/sessions/t1/history").json()
+    roles = [m["role"] for m in data["messages"]]
+    assert roles == ["user", "assistant", "tool"]
+    assert data["pending_interrupt"]["type"] == "approval"
+
+
+def test_sessions_vacio_sin_checkpointer():
+    with make_client(FakeGraph()) as client:
+        assert client.get("/sessions").json() == []

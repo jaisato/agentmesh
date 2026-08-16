@@ -1,0 +1,71 @@
+"""Servidor docs: extracción, conversión mockeada y anti path-traversal."""
+
+import subprocess
+
+from .conftest import load_mcp_server
+
+
+def _server(tmp_path, monkeypatch):
+    return load_mcp_server("docs", monkeypatch, {"AM_DOCS_WORKDIR": str(tmp_path)})
+
+
+def test_extract_text_markdown(tmp_path, monkeypatch):
+    server = _server(tmp_path, monkeypatch)
+    (tmp_path / "doc.md").write_text("# Título\n\nCuerpo del documento.", encoding="utf-8")
+    result = server.extract_text("doc.md")
+    assert "Cuerpo del documento" in result["text"]
+    assert result["chars"] > 0
+
+
+def test_extract_text_html_sin_scripts(tmp_path, monkeypatch):
+    server = _server(tmp_path, monkeypatch)
+    (tmp_path / "p.html").write_text(
+        "<html><head><style>x{}</style></head><body><h1>Hola</h1>"
+        "<script>alert(1)</script><p>Contenido</p></body></html>",
+        encoding="utf-8",
+    )
+    result = server.extract_text("p.html")
+    assert "Hola" in result["text"]
+    assert "Contenido" in result["text"]
+    assert "alert" not in result["text"]
+
+
+def test_path_traversal_denegado(tmp_path, monkeypatch):
+    server = _server(tmp_path, monkeypatch)
+    result = server.extract_text("../../etc/passwd")
+    assert "fuera del directorio permitido" in result["error"]
+
+
+def test_convert_document_via_pandoc_mockeado(tmp_path, monkeypatch):
+    server = _server(tmp_path, monkeypatch)
+    source = tmp_path / "informe.md"
+    source.write_text("# Informe", encoding="utf-8")
+
+    def fake_run(cmd, **kwargs):
+        out = cmd[cmd.index("-o") + 1]
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("convertido")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(server.shutil, "which", lambda name: "/usr/bin/pandoc")
+    monkeypatch.setattr(server.subprocess, "run", fake_run)
+    result = server.convert_document("informe.md", "html")
+    assert result["path_out"].endswith("informe.html")
+
+
+def test_convert_document_sin_pandoc(tmp_path, monkeypatch):
+    server = _server(tmp_path, monkeypatch)
+    (tmp_path / "x.md").write_text("hola", encoding="utf-8")
+    monkeypatch.setattr(server.shutil, "which", lambda name: None)
+    result = server.convert_document("x.md", "pdf")
+    assert "pandoc" in result["error"]
+
+
+def test_summarize_stub_estructura(tmp_path, monkeypatch):
+    server = _server(tmp_path, monkeypatch)
+    (tmp_path / "acta.md").write_text("Reunión del equipo. " * 20, encoding="utf-8")
+    result = server.summarize_stub("acta.md")
+    assert result["tarea"] == "resumir"
+    assert result["estructura_sugerida"]
+    assert "LLM del agente" in result["nota"]
+    assert not result["truncado"]

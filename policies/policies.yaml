@@ -1,0 +1,83 @@
+# ============================================================
+# AgentMesh — política declarativa de permisos y límites.
+# Se aplica FUERA del LLM (src/agentmesh/guardrails/policy_engine.py):
+# el modelo propone, esta política dispone. Ver ADR-0003.
+# ============================================================
+version: 1
+
+defaults:
+  # Iteraciones máximas del bucle supervisor→agente por turno
+  max_iterations: 6
+  # Llamadas a tools máximas por petición de usuario (presupuesto global)
+  max_tool_calls: 12
+  # Tamaño máximo de cualquier argumento de tool (caracteres)
+  max_arg_chars: 20000
+
+# Qué tools puede invocar cada agente. Todo lo NO listado se deniega
+# (fail-closed): el LLM ni siquiera ve las tools de otros agentes.
+agents:
+  datos:
+    description: "Datos públicos: meteo (Open-Meteo), precio de la luz (REE), avisos AEMET."
+    tools:
+      - geocode_city
+      - get_weather_forecast
+      - get_electricity_prices
+      - get_aemet_warnings
+  documentos:
+    description: "Conversión y extracción de texto de documentos (pandoc)."
+    tools:
+      - convert_document
+      - extract_text
+      - summarize_stub
+  comunicaciones:
+    description: "Borradores y envío de email con aprobación humana obligatoria."
+    tools:
+      - draft_email
+      - send_email
+      - list_drafts
+  codigo:
+    description: "Clonado acotado y análisis estático de repositorios."
+    tools:
+      - clone_repo
+      - run_static_analysis
+      - propose_fixes
+
+# Reglas por tool (se combinan con las de agente)
+tools:
+  send_email:
+    # SIEMPRE pasa por interrupt() + token HMAC emitido tras aprobación.
+    requires_approval: true
+    # Destinatarios permitidos (patrones fnmatch). Fuera → PolicyViolation.
+    recipients_allowlist:
+      - "*@example.com"
+      - "*@agentmesh.local"
+  draft_email:
+    recipients_allowlist:
+      - "*@example.com"
+      - "*@agentmesh.local"
+  clone_repo:
+    # Hosts git permitidos para URLs salientes
+    url_allowlist_hosts:
+      - "github.com"
+      - "gitlab.com"
+    max_size_mb: 50
+  convert_document:
+    max_size_mb: 10
+  extract_text:
+    max_size_mb: 10
+    # La salida se envuelve como CONTENIDO_EXTERNO no confiable
+    # (defensa contra inyección indirecta vía ficheros)
+    wrap_output_as_external: true
+  summarize_stub:
+    wrap_output_as_external: true
+  run_static_analysis:
+    # Código de terceros = contenido no confiable
+    wrap_output_as_external: true
+  get_weather_forecast:
+    # Documental: dominios salientes que usa el servidor MCP publicdata
+    url_allowlist_hosts:
+      - "api.open-meteo.com"
+      - "geocoding-api.open-meteo.com"
+  get_electricity_prices:
+    url_allowlist_hosts:
+      - "apidatos.ree.es"

@@ -1,0 +1,89 @@
+"""Nodo sintetizador: único redactor de la respuesta final.
+
+Digiere los ``artifacts`` del estado (qué tool produjo qué dato), redacta
+citando las tools usadas y pasa por el filtro de salida (redacción PII).
+Si el LLM no está disponible, degrada a un resumen determinista con los
+mismos datos: el sistema nunca se queda mudo (y es testeable sin GPU).
+"""
+
+from __future__ import annotations
+
+import logging
+from typing import Any
+
+from agentmesh.config import Settings
+from agentmesh.guardrails.output_filter import moderate, redact
+from agentmesh.llm import acomplete
+
+logger = logging.getLogger(__name__)
+
+SYNTH_SYSTEM_PROMPT = """Eres el sintetizador de AgentMesh. Recibes la petición del usuario y
+los resultados de las tools ejecutadas por los agentes. Redacta en español una respuesta
+final clara y completa que:
+1. Responda a la petición usando SOLO los datos de los resultados.
+2. Cite entre corchetes la tool que produjo cada dato, p. ej. [get_weather_forecast].
+3. Indique si quedó algo pendiente (p. ej. un email a la espera de aprobación).
+No inventes datos que no estén en los resultados."""
+
+
+def _format_artifacts(artifacts: dict[str, Any]) -> str:
+    if not artifacts:
+        return "(sin resultados de tools en este turno)"
+    lines: list[str] = []
+    for agent, items in artifacts.items():
+        lines.append(f"## Agente {agent}")
+        for item in items if isinstance(items, list) else [items]:
+            if isinstance(item, dict):
+                tool = item.get("tool", "?")
+                content = str(item.get("content", ""))[:2000]
+                lines.append(f"- [{tool}] {content}")
+            else:
+                lines.append(f"- {str(item)[:2000]}")
+    return "\n".join(lines)
+
+
+def deterministic_summary(question: str, artifacts: dict[str, Any]) -> str:
+    """Respuesta de emergencia sin LLM: lista los resultados citando tools."""
+    body = _format_artifacts(artifacts)
+    return (
+        "He recopilado los siguientes resultados de los agentes "
+        "(respuesta generada sin LLM):\n\n"
+        f"{body}\n\n"
+        f"Petición original: {question}"
+    )
+
+
+async def synthesize(
+    question: str,
+    artifacts: dict[str, Any],
+    settings: Settings,
+    *,
+    use_llm: bool = True,
+) -> str:
+    """Redacta la respuesta final y aplica el filtro de salida."""
+    text = ""
+    if use_llm:
+        try:
+            text = await acomplete(
+                [
+                    {"role": "system", "content": SYNTH_SYSTEM_PROMPT},
+                    {
+                        "role": "user",
+                        "content": (
+                            f"Petición del usuario:\n{question}\n\n"
+                            f"Resultados de tools:\n{_format_artifacts(artifacts)}"
+                        ),
+                    },
+                ],
+                settings,
+            )
+        except Exception as exc:  # noqa: BLE001 — degradación controlada
+            logger.warning("Sintetizador LLM falló (%s); usando resumen determinista", exc)
+    if not text:
+        text = deterministic_summary(question, artifacts)
+
+    if not moderate(text):
+        return "La respuesta generada no superó la moderación de salida."
+    # El email del usuario aprobado ya es conocido por él; aun así la
+    # respuesta final redacta PII por defecto (los datos viajan por logs).
+    return redact(text).text

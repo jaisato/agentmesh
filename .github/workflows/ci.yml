@@ -1,0 +1,43 @@
+# CI: lint + tests de la raíz y de cada servidor MCP (sin red/GPU)
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff==0.16.1
+      - run: ruff check .
+
+  test-root:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: pytest -v
+
+  test-mcp:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        server: [publicdata, docs, email, code]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e "./mcp-servers/${{ matrix.server }}[dev]"
+      - run: pytest mcp-servers/${{ matrix.server }}/tests -v

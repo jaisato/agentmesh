@@ -1,0 +1,31 @@
+# Publica la demo (modo borrador, sin SMTP real) en Hugging Face Spaces
+name: deploy-hf
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  sync-space:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install "huggingface_hub>=0.30"
+      - name: Subir carpeta space/ al Space Jaisato/agentmesh-demo
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          python - <<'PY'
+          import os
+          from huggingface_hub import HfApi
+
+          api = HfApi(token=os.environ["HF_TOKEN"])
+          api.create_repo("Jaisato/agentmesh-demo", repo_type="space",
+                          space_sdk="streamlit", exist_ok=True)
+          api.upload_folder(folder_path="space", repo_id="Jaisato/agentmesh-demo",
+                            repo_type="space")
+          PY

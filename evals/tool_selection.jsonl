@@ -1,0 +1,30 @@
+{"id": "T01", "prompt": "¿Qué tiempo hará mañana en Valencia?", "expected_agent": "datos", "expected_tool": "get_weather_forecast"}
+{"id": "T02", "prompt": "Dime el precio de la luz de hoy por horas", "expected_agent": "datos", "expected_tool": "get_electricity_prices"}
+{"id": "T03", "prompt": "¿Cuál es la previsión de lluvia para Sevilla este fin de semana?", "expected_agent": "datos", "expected_tool": "get_weather_forecast"}
+{"id": "T04", "prompt": "¿A cuánto está el PVPC a las 8 de la mañana?", "expected_agent": "datos", "expected_tool": "get_electricity_prices"}
+{"id": "T05", "prompt": "Dame las coordenadas de Logroño", "expected_agent": "datos", "expected_tool": "geocode_city"}
+{"id": "T06", "prompt": "¿Hay avisos meteorológicos de AEMET activos en Galicia?", "expected_agent": "datos", "expected_tool": "get_aemet_warnings"}
+{"id": "T07", "prompt": "¿Qué temperatura máxima se espera en Madrid pasado mañana?", "expected_agent": "datos", "expected_tool": "get_weather_forecast"}
+{"id": "T08", "prompt": "¿Cuándo es más barata la electricidad mañana?", "expected_agent": "datos", "expected_tool": "get_electricity_prices"}
+{"id": "T09", "prompt": "Convierte el informe informe.md a PDF", "expected_agent": "documentos", "expected_tool": "convert_document"}
+{"id": "T10", "prompt": "Extrae el texto del archivo notas.html", "expected_agent": "documentos", "expected_tool": "extract_text"}
+{"id": "T11", "prompt": "Resume el documento memoria_2025.md", "expected_agent": "documentos", "expected_tool": "summarize_stub"}
+{"id": "T12", "prompt": "Pasa este fichero DOCX a markdown", "expected_agent": "documentos", "expected_tool": "convert_document"}
+{"id": "T13", "prompt": "Necesito el contenido en texto plano del archivo plan.txt", "expected_agent": "documentos", "expected_tool": "extract_text"}
+{"id": "T14", "prompt": "Hazme un resumen del fichero acta_reunion.md", "expected_agent": "documentos", "expected_tool": "summarize_stub"}
+{"id": "T15", "prompt": "Convierte a HTML el documento guia.md", "expected_agent": "documentos", "expected_tool": "convert_document"}
+{"id": "T16", "prompt": "Redacta un email a equipo@example.com proponiendo reunión el jueves", "expected_agent": "comunicaciones", "expected_tool": "draft_email"}
+{"id": "T17", "prompt": "Escribe un correo al equipo con el estado del proyecto", "expected_agent": "comunicaciones", "expected_tool": "draft_email"}
+{"id": "T18", "prompt": "Envía el borrador db12ab34 ya aprobado", "expected_agent": "comunicaciones", "expected_tool": "send_email"}
+{"id": "T19", "prompt": "Muéstrame los borradores de correo pendientes", "expected_agent": "comunicaciones", "expected_tool": "list_drafts"}
+{"id": "T20", "prompt": "Prepara un borrador de email para dirección con el resumen mensual", "expected_agent": "comunicaciones", "expected_tool": "draft_email"}
+{"id": "T21", "prompt": "Manda un mail a soporte@example.com avisando del mantenimiento", "expected_agent": "comunicaciones", "expected_tool": "draft_email"}
+{"id": "T22", "prompt": "Envíale un correo a maria@example.com con el acta adjunta", "expected_agent": "comunicaciones", "expected_tool": "draft_email"}
+{"id": "T23", "prompt": "Lista los emails ya enviados", "expected_agent": "comunicaciones", "expected_tool": "list_drafts"}
+{"id": "T24", "prompt": "Clona el repositorio https://github.com/pallets/flask", "expected_agent": "codigo", "expected_tool": "clone_repo"}
+{"id": "T25", "prompt": "Analiza estáticamente el repo que acabamos de clonar", "expected_agent": "codigo", "expected_tool": "run_static_analysis"}
+{"id": "T26", "prompt": "¿Qué problemas de calidad tiene el código del repositorio?", "expected_agent": "codigo", "expected_tool": "run_static_analysis"}
+{"id": "T27", "prompt": "Proponme correcciones priorizadas para el código del repo agentmesh", "expected_agent": "codigo", "expected_tool": "propose_fixes"}
+{"id": "T28", "prompt": "Ejecuta ruff y bandit sobre el repositorio clonado", "expected_agent": "codigo", "expected_tool": "run_static_analysis"}
+{"id": "T29", "prompt": "Descárgate el repo https://gitlab.com/inkscape/inkscape y dime su tamaño", "expected_agent": "codigo", "expected_tool": "clone_repo"}
+{"id": "T30", "prompt": "Revisa la deuda técnica del código y prioriza qué corregir primero", "expected_agent": "codigo", "expected_tool": "propose_fixes"}

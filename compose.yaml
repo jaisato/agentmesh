@@ -1,0 +1,155 @@
+# ============================================================
+# AgentMesh — stack completo de desarrollo/producción.
+#   make up  ->  docker compose up -d --build
+# Servicios: api (8030), ui (8501), 4 servidores MCP (8101-8104),
+# postgres (5434), mailhog (1025/8025). Profile "gpu": ollama.
+# ============================================================
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.app
+    ports:
+      - "8030:8030"
+    env_file: .env
+    environment:
+      AM_MCP_PUBLICDATA_URL: http://mcp-publicdata:8101/mcp
+      AM_MCP_DOCS_URL: http://mcp-docs:8102/mcp
+      AM_MCP_EMAIL_URL: http://mcp-email:8103/mcp
+      AM_MCP_CODE_URL: http://mcp-code:8104/mcp
+      AM_CHECKPOINT_DB: /data/checkpoints.sqlite3
+      AM_AUDIT_DB: /data/audit.sqlite3
+    volumes:
+      - api-data:/data
+      - docs-data:/data/docs        # compartido con mcp-docs para las rutas de ficheros
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # alcanza el Ollama del host
+    depends_on:
+      - mcp-publicdata
+      - mcp-docs
+      - mcp-email
+      - mcp-code
+    restart: unless-stopped
+
+  ui:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.app
+    command: ["streamlit", "run", "ui/app.py", "--server.port", "8501", "--server.address", "0.0.0.0"]
+    ports:
+      - "8501:8501"
+    environment:
+      AM_API_URL: http://api:8030
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  mcp-publicdata:
+    build: ./mcp-servers/publicdata
+    ports:
+      - "8101:8101"
+    environment:
+      AEMET_API_KEY: ${AEMET_API_KEY:-}
+    restart: unless-stopped
+
+  mcp-docs:
+    build: ./mcp-servers/docs
+    ports:
+      - "8102:8102"
+    volumes:
+      - docs-data:/data/docs
+    restart: unless-stopped
+
+  mcp-email:
+    build: ./mcp-servers/email
+    ports:
+      - "8103:8103"
+    environment:
+      AM_APPROVAL_SECRET: ${AM_APPROVAL_SECRET:?define AM_APPROVAL_SECRET en .env}
+      AM_APPROVAL_TTL: ${AM_APPROVAL_TTL:-900}
+      AM_SMTP_HOST: mailhog
+      AM_SMTP_PORT: "1025"
+      AM_EMAIL_FROM: ${AM_EMAIL_FROM:-agentmesh@example.com}
+    volumes:
+      - email-data:/data
+    depends_on:
+      - mailhog
+    restart: unless-stopped
+
+  # --------------------------------------------------------------
+  # mcp-code — contenedor ENDURECIDO (ver SECURITY.md, LLM06):
+  #   - cap_drop ALL + no-new-privileges: sin capacidades de kernel.
+  #   - read_only + tmpfs: el filesystem es inmutable; los clones van
+  #     a un tmpfs volátil con tamaño acotado.
+  #   - mem_limit / pids_limit: sin fork-bombs ni OOM del host.
+  # Sobre network_mode "none": sería la opción más restrictiva, pero
+  # este servidor NECESITA red para (a) servir MCP streamable-http al
+  # gateway y (b) hacer `git clone` https. Con "none" ninguna de las
+  # dos funciona. El límite real de salida lo pone la allowlist de
+  # hosts (AM_CODE_ALLOWED_HOSTS + policy engine). Aislamiento total
+  # exigiría un sidecar-proxy de egress o gVisor:
+  # TODO(jairo): runtime gVisor (runsc) + egress proxy para mcp-code.
+  # --------------------------------------------------------------
+  mcp-code:
+    build: ./mcp-servers/code
+    ports:
+      - "8104:8104"
+    environment:
+      AM_CODE_ALLOWED_HOSTS: ${AM_CODE_ALLOWED_HOSTS:-github.com,gitlab.com}
+      AM_CODE_MAX_REPO_MB: ${AM_CODE_MAX_REPO_MB:-50}
+      AM_CODE_WORKDIR: /tmp/agentmesh-repos
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    mem_limit: 512m
+    pids_limit: 128
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:16-alpine
+    ports:
+      - "5434:5432"
+    environment:
+      POSTGRES_USER: agentmesh
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agentmesh}
+      POSTGRES_DB: agentmesh
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+    restart: unless-stopped
+
+  mailhog:
+    image: mailhog/mailhog:v1.0.1
+    ports:
+      - "1025:1025"   # SMTP (lo usa mcp-email en dev)
+      - "8025:8025"   # UI web para ver los emails enviados
+    restart: unless-stopped
+
+  # LLM local en contenedor (opcional): docker compose --profile gpu up
+  # Por defecto la app usa el Ollama del HOST via host.docker.internal.
+  ollama:
+    image: ollama/ollama:latest
+    profiles: ["gpu"]
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+
+volumes:
+  api-data:
+  docs-data:
+  email-data:
+  pg-data:
+  ollama-data:

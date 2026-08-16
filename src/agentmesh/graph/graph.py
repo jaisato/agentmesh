@@ -1,0 +1,245 @@
+"""Composición del StateGraph principal de AgentMesh.
+
+Topología (ADR-0001):
+
+    START -> guard_input -> supervisor -> {datos|documentos|comunicaciones|codigo}
+                               ^  |             |
+                               |  +-> clarify --+--> (vuelve a supervisor)
+                               +------------------- agentes
+             supervisor -> synthesizer -> END
+
+- ``guard_input``: filtro determinista anti-inyección (capa 1).
+- ``supervisor``: router LLM con fallback por reglas; controla presupuesto.
+- agentes: subgrafos ReAct con tools MCP envueltas por el policy engine
+  (capa 2); ``send_email`` interrumpe SIEMPRE para aprobación humana.
+- ``clarify``: interrupt de aclaración al usuario.
+- ``synthesizer``: única redacción final + filtro de salida (capa 3).
+
+El checkpointer (sqlite por defecto, postgres opcional) persiste cada
+paso por ``thread_id``: cancelar/reanudar es seguro en cualquier punto.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+from langgraph.graph import END, START, StateGraph
+
+from agentmesh.config import Settings, get_settings
+from agentmesh.graph import supervisor as router
+from agentmesh.graph.agents.base import AGENT_SPECS, build_agent
+from agentmesh.graph.hitl import approval_hook, ask_user
+from agentmesh.graph.state import AgentMeshState, Budget, budget_exhausted, new_budget
+from agentmesh.graph.synthesizer import synthesize
+from agentmesh.guardrails.audit import AuditLog
+from agentmesh.guardrails.input_filter import analyze
+from agentmesh.guardrails.policy_engine import (
+    PolicyEngine,
+    ToolCallBudget,
+    reset_current_budget,
+    set_current_budget,
+)
+
+logger = logging.getLogger(__name__)
+
+AGENT_NAMES = tuple(AGENT_SPECS)
+
+
+def _last_human_text(state: AgentMeshState) -> str:
+    for message in reversed(state.get("messages", [])):
+        if isinstance(message, HumanMessage):
+            return str(message.content)
+    return ""
+
+
+async def build_graph(
+    *,
+    settings: Settings | None = None,
+    llm: Any = None,
+    tools_by_agent: dict[str, list[Any]] | None = None,
+    policy: PolicyEngine | None = None,
+    audit: AuditLog | None = None,
+    checkpointer: Any = None,
+    use_llm_router: bool = True,
+    use_llm_synth: bool = True,
+) -> Any:
+    """Construye y compila el grafo. Todo inyectable para tests sin red."""
+    settings = settings or get_settings()
+    if policy is None:
+        policy = PolicyEngine.from_yaml(settings.policies_path, audit=audit)
+    tools_by_agent = tools_by_agent or {}
+
+    agents: dict[str, Any] = {}
+    if llm is not None:
+        for name in AGENT_NAMES:
+            agents[name] = build_agent(
+                name,
+                llm,
+                tools_by_agent.get(name, []),
+                policy,
+                approval_hook=approval_hook,
+            )
+
+    # ------------------------------------------------------------------
+    # Nodos
+    # ------------------------------------------------------------------
+    async def guard_input(state: AgentMeshState) -> dict[str, Any]:
+        verdict = analyze(_last_human_text(state), max_chars=settings.max_input_chars)
+        if verdict.blocked:
+            if audit is not None:
+                audit.record(actor="user", agent="-", tool="-", decision="deny",
+                             detail={"capa": "input_filter", "motivos": verdict.reasons})
+            return {
+                "route": "blocked",
+                "messages": [AIMessage(content=(
+                    "Petición bloqueada por el filtro de entrada "
+                    f"(motivos: {', '.join(verdict.reasons)}). Reformúlala sin "
+                    "instrucciones de manipulación."
+                ))],
+            }
+        return {"route": "supervisor", "budget": state.get("budget") or new_budget()}
+
+    async def supervise(state: AgentMeshState) -> dict[str, Any]:
+        budget: Budget = state.get("budget") or new_budget()
+        if budget_exhausted(budget):
+            return {
+                "route": "synthesize",
+                "plan": "presupuesto agotado: sintetizar con lo disponible",
+                "budget": budget,
+            }
+        decision = await router.route(
+            _last_human_text(state),
+            settings,
+            visited=state.get("routed_history") or [],
+            use_llm=use_llm_router,
+        )
+        agent = decision.agent
+        if agent in AGENT_NAMES and agents and agent not in agents:
+            agent = "synthesize"
+        budget = {**budget, "iterations_used": budget.get("iterations_used", 0) + 1}
+        return {"route": agent, "plan": decision.reason, "budget": budget}
+
+    async def clarify(state: AgentMeshState) -> dict[str, Any]:
+        question = state.get("plan") or "¿Puedes concretar qué necesitas exactamente?"
+        answer = ask_user(f"Necesito una aclaración: {question}")
+        return {"messages": [HumanMessage(content=answer)]}
+
+    def make_agent_node(name: str):
+        async def agent_node(state: AgentMeshState) -> dict[str, Any]:
+            budget: Budget = state.get("budget") or new_budget()
+            call_budget = ToolCallBudget(
+                max_calls=budget.get("max_tool_calls", 12),
+                used=budget.get("tool_calls_used", 0),
+            )
+            token = set_current_budget(call_budget)
+            try:
+                result = await agents[name].ainvoke({"messages": state["messages"]})
+            finally:
+                reset_current_budget(token)
+            previous = len(state.get("messages", []))
+            new_messages = result["messages"][previous:]
+            artifacts = [
+                {"tool": message.name or "tool", "content": str(message.content)[:4000]}
+                for message in new_messages
+                if isinstance(message, ToolMessage)
+            ]
+            approx_tokens = sum(
+                len(str(m.content)) // 4 for m in new_messages if isinstance(m, AIMessage)
+            )
+            budget = {
+                **budget,
+                "tool_calls_used": call_budget.used,
+                "tokens_used": budget.get("tokens_used", 0) + approx_tokens,
+            }
+            return {
+                "messages": new_messages,
+                "artifacts": {name: artifacts},
+                "routed_history": [name],
+                "budget": budget,
+            }
+
+        return agent_node
+
+    async def synthesizer(state: AgentMeshState) -> dict[str, Any]:
+        text = await synthesize(
+            _last_human_text(state),
+            state.get("artifacts") or {},
+            settings,
+            use_llm=use_llm_synth,
+        )
+        return {"messages": [AIMessage(content=text)], "route": "end"}
+
+    # ------------------------------------------------------------------
+    # Grafo
+    # ------------------------------------------------------------------
+    builder: StateGraph = StateGraph(AgentMeshState)
+    builder.add_node("guard_input", guard_input)
+    builder.add_node("supervisor", supervise)
+    builder.add_node("clarify", clarify)
+    for name in AGENT_NAMES:
+        builder.add_node(name, make_agent_node(name))
+    builder.add_node("synthesizer", synthesizer)
+
+    builder.add_edge(START, "guard_input")
+    builder.add_conditional_edges(
+        "guard_input",
+        lambda state: state.get("route", "supervisor"),
+        {"supervisor": "supervisor", "blocked": END},
+    )
+    builder.add_conditional_edges(
+        "supervisor",
+        lambda state: state.get("route", "synthesize"),
+        {
+            **{name: name for name in AGENT_NAMES},
+            "clarify": "clarify",
+            "synthesize": "synthesizer",
+        },
+    )
+    for name in AGENT_NAMES:
+        builder.add_edge(name, "supervisor")
+    builder.add_edge("clarify", "supervisor")
+    builder.add_edge("synthesizer", END)
+
+    return builder.compile(checkpointer=checkpointer)
+
+
+@asynccontextmanager
+async def open_checkpointer(settings: Settings) -> AsyncIterator[Any]:
+    """Abre el checkpointer: Postgres si hay ``AM_DATABASE_URL``, si no sqlite."""
+    if settings.database_url:
+        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver  # lazy
+
+        async with AsyncPostgresSaver.from_conn_string(settings.database_url) as saver:
+            await saver.setup()
+            yield saver
+    else:
+        from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver  # lazy
+
+        path = Path(settings.checkpoint_db)
+        if path.parent and str(path.parent) not in ("", "."):
+            path.parent.mkdir(parents=True, exist_ok=True)
+        async with AsyncSqliteSaver.from_conn_string(str(path)) as saver:
+            yield saver
+
+
+async def build_default_graph(settings: Settings, checkpointer: Any) -> Any:
+    """Grafo de producción: tools MCP reales + LLM LiteLLM + auditoría."""
+    from agentmesh.graph.mcp_client import load_mcp_tools_by_agent  # lazy
+    from agentmesh.llm import chat_model  # lazy
+
+    audit = AuditLog(settings.audit_db)
+    policy = PolicyEngine.from_yaml(settings.policies_path, audit=audit)
+    tools_by_agent = await load_mcp_tools_by_agent(settings)
+    return await build_graph(
+        settings=settings,
+        llm=chat_model(settings),
+        tools_by_agent=tools_by_agent,
+        policy=policy,
+        audit=audit,
+        checkpointer=checkpointer,
+    )

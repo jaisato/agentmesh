@@ -1,0 +1,29 @@
+# Despliegue al VPS tras publicar imágenes: compose pull/up + smoke test
+name: deploy-vps
+
+on:
+  workflow_run:
+    workflows: [docker]
+    types: [completed]
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    steps:
+      - name: Desplegar por SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.VPS_HOST }}
+          username: ${{ secrets.VPS_USER }}
+          key: ${{ secrets.VPS_SSH_KEY }}
+          script: |
+            cd /opt/agentmesh
+            docker compose pull
+            AM_APPROVAL_SECRET='${{ secrets.AM_APPROVAL_SECRET }}' docker compose up -d
+            docker system prune -f
+      - name: Smoke test
+        run: |
+          sleep 20
+          curl --fail --max-time 10 "${{ secrets.VPS_HEALTH_URL }}"

@@ -1,0 +1,141 @@
+"""Supervisor: enruta cada petición al agente adecuado (ADR-0001).
+
+Primero intenta una decisión con salida estructurada del LLM (LiteLLM).
+Si el proveedor falla o el JSON no valida, cae SIEMPRE a un router
+determinista por reglas: el sistema sigue operativo sin LLM y los tests
+de CI no necesitan GPU.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+from typing import Literal
+
+from pydantic import BaseModel
+
+from agentmesh.config import Settings
+from agentmesh.llm import acomplete
+
+logger = logging.getLogger(__name__)
+
+AgentName = Literal["datos", "documentos", "comunicaciones", "codigo", "clarify", "synthesize"]
+
+
+class RouterDecision(BaseModel):
+    """Decisión estructurada del supervisor."""
+
+    agent: AgentName
+    reason: str = ""
+
+
+# Reglas deterministas (fallback y tests). El orden importa: la primera
+# que hace match gana. "comunicaciones" va antes que "documentos" porque
+# el guion de demo mezcla email + adjuntos.
+KEYWORD_RULES: list[tuple[AgentName, re.Pattern[str]]] = [
+    (
+        "comunicaciones",
+        re.compile(
+            r"\b(email|e-mail|correo|mail|env[ií]a\w*|redacta\w*\s+un\s+(?:correo|email|mail)|"
+            r"borrador(?:es)?\s+de\s+(?:correo|email)|escribe\s+a\s+\S+@|destinatari\w+)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "datos",
+        re.compile(
+            r"\b(tiempo|meteo\w*|clima|previsi[oó]n|lluvia|llover|temperatura\w*|viento|"
+            r"precio\s+de\s+la\s+luz|luz\b|electricidad|el[eé]ctric\w+|pvpc|tarifa|"
+            r"aviso\s+meteorol[oó]gico|aemet|coordenadas|geocodifica\w*)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "codigo",
+        re.compile(
+            r"\b(repo\w*|repositori\w+|github|gitlab|c[oó]digo|an[aá]lisis\s+est[aá]tico|"
+            r"clona\w*|ruff|bandit|radon|lint\w*|bugs?|deuda\s+t[eé]cnica|refactor\w*)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "documentos",
+        re.compile(
+            r"\b(documento\w*|fichero\w*|archivo\w*|convierte\w*|conversi[oó]n|pdf|docx|"
+            r"markdown|html|extrae\w*\s+(?:el\s+)?texto|resume\w*\s+(?:el|este|un)\s+"
+            r"(?:documento|fichero|archivo|informe)|pandoc)\b",
+            re.IGNORECASE,
+        ),
+    ),
+]
+
+ROUTER_SYSTEM_PROMPT = """Eres el supervisor de AgentMesh. Clasifica la petición del usuario
+en UNO de estos agentes y responde SOLO con un objeto JSON:
+
+- "datos": meteorología (Open-Meteo/AEMET), precio de la luz (REE), geocodificación.
+- "documentos": convertir documentos (pandoc), extraer texto, preparar resúmenes de ficheros.
+- "comunicaciones": redactar borradores de email y enviarlos (con aprobación humana).
+- "codigo": clonar repositorios permitidos y ejecutar análisis estático.
+- "clarify": la petición es ambigua; hay que preguntar al usuario.
+- "synthesize": no hace falta ningún agente más; redactar la respuesta final.
+
+Si en la conversación ya hay resultados de un agente (mensajes de tools) y la petición
+tiene partes pendientes de OTRO agente, elige ese otro agente. Si todo está resuelto,
+elige "synthesize".
+
+Formato exacto: {"agent": "<uno de la lista>", "reason": "<motivo breve en español>"}"""
+
+
+def route_by_rules(text: str, visited: list[str] | None = None) -> RouterDecision:
+    """Router determinista por palabras clave (sin LLM).
+
+    Con ``visited`` evita repetir agente: si todos los que matchean ya se
+    visitaron, sintetiza. Si nada matchea, pide aclaración.
+    """
+    visited = visited or []
+    matches = [agent for agent, pattern in KEYWORD_RULES if pattern.search(text)]
+    for agent in matches:
+        if agent not in visited:
+            return RouterDecision(agent=agent, reason="regla determinista por palabras clave")
+    if matches:
+        return RouterDecision(agent="synthesize", reason="agentes de la petición ya visitados")
+    if visited:
+        return RouterDecision(agent="synthesize", reason="sin más trabajo detectable por reglas")
+    return RouterDecision(agent="clarify", reason="petición ambigua: sin dominio reconocible")
+
+
+def _parse_decision(raw: str) -> RouterDecision:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```[a-z]*\s*|\s*```$", "", text, flags=re.IGNORECASE | re.DOTALL)
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end == -1:
+        raise ValueError(f"sin objeto JSON en la respuesta del router: {raw!r}")
+    data = json.loads(text[start : end + 1])
+    return RouterDecision.model_validate(data)
+
+
+async def route(
+    text: str,
+    settings: Settings,
+    *,
+    visited: list[str] | None = None,
+    use_llm: bool = True,
+) -> RouterDecision:
+    """Decide el siguiente agente. LLM con salida estructurada; fallback a reglas."""
+    if use_llm:
+        try:
+            context = f"Agentes ya ejecutados en este turno: {visited or 'ninguno'}."
+            raw = await acomplete(
+                [
+                    {"role": "system", "content": ROUTER_SYSTEM_PROMPT},
+                    {"role": "user", "content": f"{context}\n\nPetición: {text}"},
+                ],
+                settings,
+                json_mode=True,
+            )
+            return _parse_decision(raw)
+        except Exception as exc:  # noqa: BLE001 — cualquier fallo del LLM cae a reglas
+            logger.warning("Router LLM falló (%s); usando fallback determinista", exc)
+    return route_by_rules(text, visited=visited)

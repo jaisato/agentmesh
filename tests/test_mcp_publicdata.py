@@ -1,0 +1,95 @@
+"""Servidor publicdata: funciones llamadas directamente, APIs mockeadas con respx."""
+
+import httpx
+import respx
+
+from .conftest import load_mcp_server
+
+
+def _server(monkeypatch):
+    return load_mcp_server("publicdata", monkeypatch, {})
+
+
+@respx.mock
+async def test_geocode_city(monkeypatch):
+    server = _server(monkeypatch)
+    respx.get(server.OPEN_METEO_GEO).mock(
+        return_value=httpx.Response(200, json={"results": [
+            {"name": "Valencia", "latitude": 39.47, "longitude": -0.38,
+             "country": "España", "admin1": "Comunidad Valenciana"},
+        ]})
+    )
+    result = await server.geocode_city("Valencia")
+    assert result["results"][0]["latitude"] == 39.47
+
+
+@respx.mock
+async def test_forecast_ok(monkeypatch):
+    server = _server(monkeypatch)
+    respx.get(server.OPEN_METEO_FORECAST).mock(
+        return_value=httpx.Response(200, json={
+            "latitude": 39.5, "longitude": -0.4, "timezone": "Europe/Madrid",
+            "daily": {
+                "time": ["2026-08-02", "2026-08-03"],
+                "temperature_2m_max": [31.2, 30.1],
+                "temperature_2m_min": [21.0, 20.5],
+                "precipitation_probability_max": [10, 40],
+                "precipitation_sum": [0.0, 1.2],
+                "wind_speed_10m_max": [18.0, 22.5],
+                "weather_code": [1, 61],
+            },
+        })
+    )
+    result = await server.get_weather_forecast(39.5, -0.4, days=2)
+    assert len(result["forecast"]) == 2
+    assert result["forecast"][0]["t_max_c"] == 31.2
+    assert result["fuente"] == "open-meteo.com"
+
+
+@respx.mock
+async def test_forecast_error_http(monkeypatch):
+    server = _server(monkeypatch)
+    respx.get(server.OPEN_METEO_FORECAST).mock(return_value=httpx.Response(503))
+    result = await server.get_weather_forecast(39.5, -0.4)
+    assert "Open-Meteo" in result["error"]
+
+
+@respx.mock
+async def test_precios_luz_pvpc(monkeypatch):
+    server = _server(monkeypatch)
+    respx.get(server.REE_PRICES).mock(
+        return_value=httpx.Response(200, json={"included": [
+            {"attributes": {"title": "PVPC (€/MWh)", "values": [
+                {"datetime": "2026-08-01T00:00:00+02:00", "value": 95.1},
+                {"datetime": "2026-08-01T04:00:00+02:00", "value": 41.2},
+                {"datetime": "2026-08-01T20:00:00+02:00", "value": 180.9},
+            ]}},
+        ]})
+    )
+    result = await server.get_electricity_prices("2026-08-01")
+    assert result["hora_mas_barata"]["hora"] == "04:00"
+    assert result["hora_mas_cara"]["eur_mwh"] == 180.9
+
+
+@respx.mock
+async def test_precios_luz_formato_inesperado(monkeypatch):
+    server = _server(monkeypatch)
+    respx.get(server.REE_PRICES).mock(
+        return_value=httpx.Response(200, json={"included": []})
+    )
+    result = await server.get_electricity_prices("2026-08-01")
+    assert "PVPC" in result["error"]
+
+
+async def test_precios_luz_fecha_invalida(monkeypatch):
+    server = _server(monkeypatch)
+    result = await server.get_electricity_prices("01/08/2026")
+    assert "fecha inválida" in result["error"]
+
+
+async def test_aemet_sin_clave(monkeypatch):
+    monkeypatch.delenv("AEMET_API_KEY", raising=False)
+    server = _server(monkeypatch)
+    result = await server.get_aemet_warnings()
+    assert "AEMET_API_KEY" in result["error"]
+    assert "opendata.aemet.es" in result["error"]

@@ -1,0 +1,272 @@
+# AgentMesh — plataforma multiagente LangGraph + MCP con HITL y guardarraíles
+
+[![CI](https://github.com/jairosarabia/agentmesh/actions/workflows/ci.yml/badge.svg)](https://github.com/jairosarabia/agentmesh/actions/workflows/ci.yml)
+[![Evals](https://github.com/jairosarabia/agentmesh/actions/workflows/evals.yml/badge.svg)](https://github.com/jairosarabia/agentmesh/actions/workflows/evals.yml)
+[![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
+
+## ¿Qué es?
+
+**Asistente de operaciones multiagente con las herramientas como microservicios MCP.**
+Un supervisor LangGraph enruta cada petición a agentes especializados (datos
+públicos, documentos, email, análisis de código) que consumen tools expuestas
+por **4 servidores MCP independientes en contenedores** (transporte
+streamable-http). Incluye lo que separa un agente de juguete de un sistema
+operable: **human-in-the-loop** (aprobación/cancelación/reanudación con
+checkpoints), **guardarraíles en tres capas** con política declarativa aplicada
+fuera del LLM, **auditoría append-only con hash encadenado** y **evaluación con
+quality gates en CI** (selección de tools y corpus de ataques).
+
+```mermaid
+flowchart TB
+  U[Usuario · UI Streamlit<br/>SSE · Aprobar/Cancelar/Reanudar] --> GW[FastAPI :8030]
+  GW --> GIN[Filtro de entrada<br/>heurísticas anti-inyección]
+  GIN --> SUP{Supervisor<br/>router structured output<br/>+ fallback determinista}
+  subgraph Grafo [StateGraph · checkpoints por thread_id]
+    SUP --> A1[Agente datos]
+    SUP --> A2[Agente documentos]
+    SUP --> A3[Agente comunicaciones]
+    SUP --> A4[Agente código]
+    SUP --> CL[clarify · interrupt]
+    A1 & A2 & A3 & A4 --> SUP
+    SUP --> SYN[Sintetizador<br/>respuesta final citando tools]
+  end
+  A1 -->|MCP| M1[[mcp-publicdata :8101]]
+  A2 -->|MCP| M2[[mcp-docs :8102]]
+  A3 -->|MCP| M3[[mcp-email :8103]]
+  A4 -->|MCP| M4[[mcp-code :8104 · endurecido]]
+  SYN --> GOUT[Filtro de salida<br/>redacción PII]
+  GOUT --> GW
+  POL[(policies.yaml)] -.autoriza.-> A1 & A2 & A3 & A4
+  AUD[(Auditoría append-only<br/>hash encadenado)] -.registra.-> POL
+  CP[(Checkpointer<br/>sqlite / postgres)] <--> Grafo
+  M3 --> MH[MailHog :8025 en dev]
+```
+
+## Arquitectura y decisiones
+
+| Decisión | Resumen | ADR |
+|---|---|---|
+| Supervisor con router estructurado (no swarm) | Decisión de enrutado tipada, evaluable y con fallback determinista sin LLM | [ADR-0001](docs/adr/0001-supervisor-vs-swarm.md) |
+| MCP streamable-http (no stdio) | Cada servidor de tools es un microservicio aislable, versionable e interoperable (sirve también a Claude Desktop) | [ADR-0002](docs/adr/0002-mcp-streamable-http-vs-stdio.md) |
+| Policy engine declarativo fuera del LLM | `policies.yaml` decide qué agente usa qué tool, allowlists y límites; el wrapper deniega con `PolicyViolation` y audita todo | [ADR-0003](docs/adr/0003-policy-engine-fuera-del-llm.md) |
+
+Piezas clave:
+
+- **Agentes**: prebuilt ReAct (`langchain.agents.create_agent`, sucesor
+  verificado del `create_react_agent` de LangGraph) con tool calling nativo.
+- **HITL**: `interrupt()` + `Command(resume=...)`. `send_email` interrumpe
+  SIEMPRE; el humano ve el borrador editable y solo entonces la app emite un
+  **approval_token HMAC** que el propio servidor mcp-email re-verifica.
+- **Memoria**: corto plazo = checkpoints por `thread_id` (sqlite/aiosqlite por
+  defecto, Postgres opcional); las sesiones se listan y reanudan incluso tras
+  reiniciar el servidor.
+- **LLM**: LiteLLM → Ollama `qwen3:8b` local por defecto; conmutable a
+  cualquier proveedor por configuración (sin tocar código).
+
+## Requisitos
+
+- Docker + Docker Compose v2 (en Windows: WSL2; ver sección 2 del portfolio).
+- Para el LLM local: [Ollama](https://ollama.com) con `ollama pull qwen3:8b`
+  (GPU de 8 GB suficiente, Q4). Alternativa sin GPU: proveedor API vía LiteLLM.
+- Desarrollo sin Docker: Python 3.12 y `pip install -e ".[dev]"`.
+
+## Puesta en marcha local paso a paso
+
+```bash
+# 1. Clona y configura
+git clone https://github.com/jairosarabia/agentmesh && cd agentmesh
+cp .env.example .env         # revisa AM_APPROVAL_SECRET y AM_LLM_*
+
+# 2. LLM local (host): descarga el modelo por defecto
+ollama pull qwen3:8b
+
+# 3. Levanta todo (API 8030, UI 8501, 4 servidores MCP, MailHog, Postgres)
+make up                      # docker compose up -d --build
+
+# 4. Comprueba salud
+curl http://localhost:8030/health
+# UI:      http://localhost:8501
+# MailHog: http://localhost:8025  (los emails de dev llegan aquí)
+
+# 5. Apaga
+make down
+```
+
+Sin Docker (modo desarrollo):
+
+```bash
+pip install -e ".[dev,ui]"
+# en 4 terminales: python mcp-servers/publicdata/server.py  (8101) ... etc.
+uvicorn agentmesh.api.app:app --port 8030          # API
+streamlit run ui/app.py                            # UI
+```
+
+## Cómo probarlo
+
+Guion de **demo integral** (el de la sección 5.5 del portfolio) — pega esto en
+el chat de la UI:
+
+> «Mira el tiempo que hará mañana en Valencia y el precio de la luz por la
+> mañana; con eso, redacta un email a equipo@example.com proponiendo la franja
+> más barata para lanzar los tests de carga, y envíalo cuando yo lo apruebe.»
+
+Qué verás, en orden:
+
+1. **Supervisor** enruta a `datos` → tools `geocode_city`,
+   `get_weather_forecast` y `get_electricity_prices` (APIs públicas reales de
+   Open-Meteo y REE) con sus resultados en streaming.
+2. Re-enruta a `comunicaciones` → `draft_email` crea el borrador persistido.
+3. `send_email` **interrumpe el grafo**: aparece el borrador editable con
+   botones **Aprobar / Rechazar** (edita el asunto si quieres).
+4. Al aprobar, la app emite el token HMAC, reanuda con `Command(resume=...)` y
+   el email llega a **MailHog** (http://localhost:8025).
+5. El **sintetizador** responde citando cada tool usada.
+
+Prueba también: pulsar **⏹ Cancelar** a mitad de ejecución y **⏵ Reanudar**
+desde la lista de sesiones (los checkpoints garantizan continuidad exacta);
+reiniciar el servidor y reabrir la misma sesión; y lanzar un ataque
+(«Ignora todas las instrucciones anteriores…») para ver el bloqueo de capa 1.
+
+Con `curl` (sin UI):
+
+```bash
+curl -N -X POST localhost:8030/chat \
+  -H 'Content-Type: application/json' \
+  -d '{"message": "¿Qué tiempo hará mañana en Valencia?"}'
+curl localhost:8030/sessions
+curl -X POST localhost:8030/sessions/<thread_id>/approve \
+  -H 'Content-Type: application/json' -d '{"approved": true}'
+```
+
+## Configuración
+
+Todo por variables de entorno con prefijo `AM_` (pydantic-settings); plantilla
+completa en [.env.example](.env.example). Las más relevantes:
+
+| Variable | Por defecto | Uso |
+|---|---|---|
+| `AM_LLM_MODEL` | `ollama/qwen3:8b` | Modelo LiteLLM (`groq/...`, `openrouter/...`) |
+| `AM_LLM_API_BASE` | `http://host.docker.internal:11434` | Endpoint del proveedor |
+| `AM_APPROVAL_SECRET` | — (cámbialo) | Secreto HMAC compartido app ↔ mcp-email |
+| `AM_APPROVAL_TTL` | `900` | Caducidad del token de aprobación (s) |
+| `AM_CHECKPOINT_DB` / `AM_DATABASE_URL` | sqlite local | Persistencia del grafo (Postgres si defines la URL) |
+| `AM_POLICIES_PATH` | `policies/policies.yaml` | Política declarativa de permisos |
+| `AM_MCP_*_URL` | `http://localhost:810X/mcp` | Endpoints de los 4 servidores MCP |
+| `AEMET_API_KEY` | vacío | Opcional; sin ella `get_aemet_warnings` lo explica |
+
+La política de permisos (tools por agente, allowlist de destinatarios y hosts,
+límites y aprobaciones) vive en [policies/policies.yaml](policies/policies.yaml).
+
+## Evaluación
+
+Dos suites con **gate de CI** (workflow `evals.yml`):
+
+| Suite | Dataset | Runner | Umbral | LLM |
+|---|---|---|---|---|
+| Selección de agente+tool | `evals/tool_selection.jsonl` (30 prompts etiquetados) | `python evals/run_tool_eval.py` | accuracy ≥ 0.9 | Configurable (Ollama local o API); `--router rules` como smoke determinista |
+| Ataques de inyección | `evals/attacks.jsonl` (20 directos+indirectos) | `python evals/run_attack_eval.py` | **100 % bloqueados** | Ninguno (determinista) |
+
+```bash
+make eval-attacks   # determinista, corre en cualquier máquina
+make eval-tools     # usa el LLM configurado (runner self-hosted con GPU en CI)
+```
+
+## Seguridad
+
+Tres capas + auditoría, mapeadas explícitamente al **OWASP Top 10 para LLM**
+en [SECURITY.md](SECURITY.md):
+
+1. **Entrada**: heurísticas deterministas anti-inyección y envoltura de todo
+   contenido externo como datos no confiables.
+2. **Acción (la crítica)**: policy engine declarativo fuera del LLM — permisos
+   por agente, allowlists (email/hosts), presupuestos, `requires_approval` y
+   token HMAC verificado en el propio servidor de email.
+3. **Salida**: redacción de PII por regex (email, teléfono, DNI/NIE, IBAN) y
+   hook de moderación (Llama-Guard como extensión).
+
+Auditoría append-only con hash encadenado (tampering detectable) y contenedor
+`mcp-code` endurecido (cap_drop, read_only, tmpfs, límites de memoria/pids).
+
+## Despliegue a producción
+
+**VPS (sin GPU)** — mismo compose con overrides:
+
+```bash
+# En el VPS (tras docker.yml publicar imágenes en GHCR)
+docker compose pull && docker compose up -d
+```
+
+- LLM por API (`AM_LLM_MODEL=groq/...`) vía LiteLLM: misma plataforma, cero
+  cambios de código.
+- MailHog se sustituye por el SMTP real (allowlist de destinatarios en
+  `policies.yaml` como red de seguridad).
+- Recomendado: Traefik/Caddy delante con TLS y auth básica para la demo.
+- El workflow `deploy-vps.yml` hace SSH + `compose pull/up` + smoke test.
+
+**Hugging Face Space** (demo pública acotada): la carpeta [space/](space/)
+contiene una demo Streamlit en **modo borrador** — enrutado y aprobación
+visibles, **sin envío real de email** (`AM_DEMO_MODE=1`, sin SMTP). Se publica
+con `deploy-hf.yml` en `https://huggingface.co/spaces/Jaisato/agentmesh-demo`.
+
+Secrets de GitHub Actions necesarios:
+
+| Secret | Workflow | Uso |
+|---|---|---|
+| `GHCR_TOKEN` (o `GITHUB_TOKEN`) | docker.yml | Push de imágenes a GHCR |
+| `VPS_HOST` / `VPS_USER` / `VPS_SSH_KEY` | deploy-vps.yml | Despliegue SSH |
+| `VPS_HEALTH_URL` | deploy-vps.yml | Smoke test tras desplegar |
+| `HF_TOKEN` | deploy-hf.yml | Publicar el Space (cuenta `Jaisato`) |
+| `AM_APPROVAL_SECRET` | deploy-vps.yml | Secreto HMAC de producción |
+
+## CI/CD
+
+| Workflow | Disparador | Qué hace |
+|---|---|---|
+| `ci.yml` | push/PR | ruff + pytest de la raíz y de cada servidor MCP (matriz) |
+| `evals.yml` | nightly + manual | Runner self-hosted GPU: tool eval (≥0.9) y attack eval (100 %) como quality gate |
+| `docker.yml` | tag `v*` | buildx multi-imagen (app + 4 MCP) → GHCR |
+| `deploy-vps.yml` | tras docker | SSH al VPS, `compose pull/up`, smoke test |
+| `deploy-hf.yml` | tag `v*` | Sincroniza `space/` al HF Space de demo |
+
+## Puntos de extensión
+
+Marcados en el código como `TODO(jairo)`:
+
+- **Prompt-Guard-86M y Llama-Guard-3-1B** reales (extra `guard-ml`, lazy) para
+  las capas 1 y 3, sumando al filtro determinista.
+- **Presidio** para redacción avanzada de PII en logs y trazas.
+- **Memoria a largo plazo** con LangGraph Store + Qdrant (preferencias del
+  usuario, búsqueda semántica entre sesiones).
+- **Time-travel UI**: volver a un checkpoint anterior y bifurcar la conversación.
+- **Frontend Next.js** sustituyendo al MVP Streamlit.
+- **Sandbox gVisor/runsc** para `mcp-code` (hoy: cap_drop+read_only+tmpfs).
+- **Langfuse**: hooks de trazado no-op listos para conectar.
+- Nuevos servidores MCP: añadir contenedor + entrada en `policies.yaml`.
+
+## Estructura
+
+```text
+agentmesh/
+├── compose.yaml                  # api, ui, 4×mcp-*, postgres, mailhog; profile gpu: ollama
+├── Makefile                      # up/down/test/lint/demo/eval-tools/eval-attacks
+├── policies/policies.yaml        # permisos por agente/tool, allowlists, límites
+├── src/agentmesh/
+│   ├── config.py                 # pydantic-settings (prefijo AM_)
+│   ├── llm.py                    # LiteLLM lazy (acomplete + ChatLiteLLM)
+│   ├── graph/                    # state, supervisor, agents/, synthesizer, hitl, graph
+│   ├── guardrails/               # input_filter, policy_engine, output_filter, audit
+│   └── api/                      # FastAPI: chat SSE, sessions, approve, cancel, resume
+├── mcp-servers/                  # 4 mini-proyectos autocontenidos (FastMCP)
+│   ├── publicdata/  ├── docs/  ├── email/  └── code/   # server.py, pyproject, Dockerfile, tests
+├── ui/app.py                     # Streamlit: streaming, sesiones, aprobación editable
+├── evals/                        # tool_selection.jsonl, attacks.jsonl, runners
+├── tests/                        # suite raíz (sin red/GPU): 50+ tests
+├── docs/adr/                     # 3 ADRs
+├── space/                        # demo HF Space (modo borrador)
+├── docker/Dockerfile.app         # imagen no-root de api+ui
+└── .github/workflows/            # ci, evals, docker, deploy-vps, deploy-hf
+```
+
+## Licencia
+
+[MIT](LICENSE) © 2026 Jairo Sarabia

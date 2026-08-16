@@ -1,0 +1,206 @@
+"""Servidor MCP «publicdata»: datos públicos (meteo, luz, avisos).
+
+Mini-proyecto autocontenido (FastMCP, transporte streamable-http, puerto
+8101). Tools:
+
+- ``geocode_city``: geocodificación de Open-Meteo (sin clave).
+- ``get_weather_forecast``: previsión diaria de Open-Meteo (sin clave).
+- ``get_electricity_prices``: precio horario PVPC vía la API pública de
+  REE (apidatos.ree.es, sin token).
+- ``get_aemet_warnings``: stub de avisos AEMET; requiere ``AEMET_API_KEY``
+  (gratuita) y sin ella devuelve un mensaje claro.
+
+Los tests importan estas funciones directamente (no levantan servidor).
+"""
+
+from __future__ import annotations
+
+import os
+from datetime import date as date_cls
+from typing import Any
+
+import httpx
+from mcp.server.fastmcp import FastMCP
+
+OPEN_METEO_GEO = "https://geocoding-api.open-meteo.com/v1/search"
+OPEN_METEO_FORECAST = "https://api.open-meteo.com/v1/forecast"
+REE_PRICES = "https://apidatos.ree.es/es/datos/mercados/precios-mercados-tiempo-real"
+AEMET_WARNINGS = "https://opendata.aemet.es/opendata/api/avisos_cap/ultimoelaborado/area/{area}"
+
+TIMEOUT = httpx.Timeout(15.0)
+
+mcp = FastMCP(
+    "publicdata",
+    instructions="Datos públicos: meteorología, precio de la luz y avisos AEMET.",
+    host=os.getenv("MCP_HOST", "0.0.0.0"),
+    port=int(os.getenv("MCP_PORT", "8101")),
+)
+
+
+async def geocode_city(name: str) -> dict[str, Any]:
+    """Geocodifica una ciudad (Open-Meteo). Devuelve candidatos con lat/lon."""
+    params = {"name": name, "count": 5, "language": "es", "format": "json"}
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            response = await client.get(OPEN_METEO_GEO, params=params)
+            response.raise_for_status()
+            data = response.json()
+    except httpx.HTTPError as exc:
+        return {"error": f"geocoding no disponible: {exc}"}
+    results = [
+        {
+            "name": item.get("name"),
+            "latitude": item.get("latitude"),
+            "longitude": item.get("longitude"),
+            "country": item.get("country"),
+            "admin1": item.get("admin1"),
+        }
+        for item in data.get("results", []) or []
+    ]
+    if not results:
+        return {"error": f"sin resultados de geocodificación para '{name}'"}
+    return {"results": results}
+
+
+async def get_weather_forecast(lat: float, lon: float, days: int = 3) -> dict[str, Any]:
+    """Previsión diaria (Open-Meteo): temperaturas, precipitación y viento."""
+    days = max(1, min(int(days), 16))
+    params = {
+        "latitude": lat,
+        "longitude": lon,
+        "forecast_days": days,
+        "daily": ",".join(
+            [
+                "temperature_2m_max",
+                "temperature_2m_min",
+                "precipitation_probability_max",
+                "precipitation_sum",
+                "wind_speed_10m_max",
+                "weather_code",
+            ]
+        ),
+        "timezone": "auto",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            response = await client.get(OPEN_METEO_FORECAST, params=params)
+            response.raise_for_status()
+            data = response.json()
+    except httpx.HTTPError as exc:
+        return {"error": f"Open-Meteo no disponible: {exc}"}
+    daily = data.get("daily") or {}
+    if not daily.get("time"):
+        return {"error": "respuesta de Open-Meteo sin datos diarios"}
+    forecast = [
+        {
+            "date": daily["time"][i],
+            "t_max_c": daily.get("temperature_2m_max", [None] * days)[i],
+            "t_min_c": daily.get("temperature_2m_min", [None] * days)[i],
+            "prob_precipitacion_pct": daily.get("precipitation_probability_max", [None] * days)[i],
+            "precipitacion_mm": daily.get("precipitation_sum", [None] * days)[i],
+            "viento_max_kmh": daily.get("wind_speed_10m_max", [None] * days)[i],
+            "weather_code": daily.get("weather_code", [None] * days)[i],
+        }
+        for i in range(len(daily["time"]))
+    ]
+    return {
+        "latitude": data.get("latitude"),
+        "longitude": data.get("longitude"),
+        "timezone": data.get("timezone"),
+        "forecast": forecast,
+        "fuente": "open-meteo.com",
+    }
+
+
+async def get_electricity_prices(date: str = "") -> dict[str, Any]:
+    """Precio horario de la electricidad (PVPC) vía apidatos.ree.es.
+
+    ``date`` en formato ISO (YYYY-MM-DD); vacío = hoy. API pública de
+    Red Eléctrica, sin token.
+    """
+    try:
+        day = date_cls.fromisoformat(date) if date else date_cls.today()
+    except ValueError:
+        return {"error": f"fecha inválida: '{date}' (usa YYYY-MM-DD)"}
+    params = {
+        "start_date": f"{day.isoformat()}T00:00",
+        "end_date": f"{day.isoformat()}T23:59",
+        "time_trunc": "hour",
+    }
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            response = await client.get(REE_PRICES, params=params)
+            response.raise_for_status()
+            data = response.json()
+    except httpx.HTTPError as exc:
+        return {"error": f"API de REE no disponible: {exc}"}
+
+    try:
+        pvpc = next(
+            serie
+            for serie in data.get("included", [])
+            if "PVPC" in (serie.get("attributes", {}).get("title") or "").upper()
+        )
+        values = pvpc["attributes"]["values"]
+    except (StopIteration, KeyError):
+        return {"error": "respuesta de REE sin serie PVPC (formato inesperado)"}
+
+    prices = [
+        {"hora": item.get("datetime", "")[11:16], "eur_mwh": item.get("value")}
+        for item in values
+    ]
+    if not prices:
+        return {"error": "REE devolvió la serie PVPC vacía para esa fecha"}
+    cheapest = min(prices, key=lambda p: p["eur_mwh"] or float("inf"))
+    priciest = max(prices, key=lambda p: p["eur_mwh"] or float("-inf"))
+    return {
+        "date": day.isoformat(),
+        "unidad": "EUR/MWh",
+        "precios": prices,
+        "hora_mas_barata": cheapest,
+        "hora_mas_cara": priciest,
+        "fuente": "apidatos.ree.es (PVPC)",
+    }
+
+
+async def get_aemet_warnings(area: str = "esp") -> dict[str, Any]:
+    """Avisos meteorológicos AEMET (stub). Requiere ``AEMET_API_KEY``.
+
+    Sin clave devuelve un mensaje claro con instrucciones. Con clave hace
+    la primera llamada del flujo OpenData (que devuelve la URL de datos).
+    """
+    api_key = os.getenv("AEMET_API_KEY", "").strip()
+    if not api_key:
+        return {
+            "error": (
+                "AEMET_API_KEY no configurada. Solicita una clave gratuita en "
+                "https://opendata.aemet.es/centrodedescargas/altaUsuario y "
+                "expórtala como variable de entorno AEMET_API_KEY."
+            )
+        }
+    url = AEMET_WARNINGS.format(area=area)
+    try:
+        async with httpx.AsyncClient(timeout=TIMEOUT) as client:
+            response = await client.get(url, params={"api_key": api_key})
+            response.raise_for_status()
+            meta = response.json()
+    except httpx.HTTPError as exc:
+        return {"error": f"AEMET OpenData no disponible: {exc}"}
+    return {
+        "area": area,
+        "estado": meta.get("estado"),
+        "datos_url": meta.get("datos"),
+        "nota": "stub: descarga y parsing CAP pendientes",  # TODO(jairo)
+    }
+
+
+# Registro de tools MCP (el decorador conserva la función original,
+# por eso los tests pueden llamarlas directamente).
+mcp.tool()(geocode_city)
+mcp.tool()(get_weather_forecast)
+mcp.tool()(get_electricity_prices)
+mcp.tool()(get_aemet_warnings)
+
+
+if __name__ == "__main__":
+    mcp.run(transport="streamable-http")

@@ -1,0 +1,147 @@
+"""Policy engine: permisos por agente, allowlists, approval, presupuesto y wrapper."""
+
+import pytest
+from langchain_core.tools import StructuredTool
+
+from agentmesh.guardrails.policy_engine import (
+    PolicyEngine,
+    PolicyViolation,
+    ToolCallBudget,
+)
+
+
+def test_tools_permitidas_por_agente(engine):
+    assert engine.is_allowed("datos", "get_weather_forecast")
+    assert engine.is_allowed("comunicaciones", "send_email")
+    assert not engine.is_allowed("datos", "send_email")
+    assert not engine.is_allowed("documentos", "clone_repo")
+
+
+def test_agente_desconocido_todo_denegado(engine):
+    assert engine.allowed_tools("intruso") == set()
+    with pytest.raises(PolicyViolation):
+        engine.check_call("intruso", "get_weather_forecast", {})
+
+
+def test_requires_approval_send_email(engine):
+    assert engine.requires_approval("send_email")
+    assert not engine.requires_approval("draft_email")
+
+
+def test_allowlist_destinatarios(engine):
+    engine.check_call(
+        "comunicaciones", "send_email", {"to": "equipo@example.com", "subject": "x", "body": "y"}
+    )
+    with pytest.raises(PolicyViolation, match="allowlist"):
+        engine.check_call(
+            "comunicaciones", "send_email",
+            {"to": "atacante@evil.com", "subject": "x", "body": "y"},
+        )
+
+
+def test_allowlist_hosts_git(engine):
+    engine.check_call("codigo", "clone_repo", {"url": "https://github.com/pallets/flask"})
+    with pytest.raises(PolicyViolation, match="allowlist"):
+        engine.check_call("codigo", "clone_repo", {"url": "https://evil.example.com/x.git"})
+
+
+def test_argumento_gigante_denegado(engine):
+    with pytest.raises(PolicyViolation, match="caracteres"):
+        engine.check_call(
+            "comunicaciones", "draft_email",
+            {"to": "a@example.com", "subject": "x", "body": "z" * 20001},
+        )
+
+
+def test_presupuesto_de_llamadas():
+    budget = ToolCallBudget(max_calls=2)
+    budget.consume("t1")
+    budget.consume("t2")
+    with pytest.raises(PolicyViolation, match="presupuesto"):
+        budget.consume("t3")
+
+
+def _fake_tool(name: str, calls: list):
+    async def fn(**kwargs):
+        calls.append({"tool": name, **kwargs})
+        return f"{name} ejecutada"
+
+    async def typed(to: str = "", subject: str = "", body: str = "",
+                    draft_id: str = "", approval_token: str = "", url: str = "",
+                    lat: float = 0.0, lon: float = 0.0, days: int = 3) -> str:
+        return await fn(to=to, subject=subject, body=body, draft_id=draft_id,
+                        approval_token=approval_token, url=url)
+
+    return StructuredTool.from_function(coroutine=typed, name=name, description=f"tool {name}")
+
+
+def test_wrap_tools_filtra_las_no_permitidas(engine):
+    calls: list = []
+    tools = [_fake_tool("get_weather_forecast", calls), _fake_tool("send_email", calls)]
+    wrapped = engine.wrap_tools("datos", tools)
+    assert [t.name for t in wrapped] == ["get_weather_forecast"]
+
+
+async def test_wrapper_deniega_y_audita(policies_path, audit):
+    engine = PolicyEngine.from_yaml(policies_path, audit=audit)
+    calls: list = []
+    [wrapped] = engine.wrap_tools("comunicaciones", [_fake_tool("draft_email", calls)])
+    result = await wrapped.ainvoke(
+        {"to": "fuera@evil.com", "subject": "x", "body": "y"}
+    )
+    assert "PolicyViolation" in result
+    assert calls == []  # la tool real nunca se ejecutó
+    decisions = [e["decision"] for e in audit.entries()]
+    assert "deny" in decisions
+
+
+async def test_requires_approval_sin_canal_hitl_deniega(engine):
+    calls: list = []
+    [wrapped] = engine.wrap_tools("comunicaciones", [_fake_tool("send_email", calls)])
+    result = await wrapped.ainvoke(
+        {"draft_id": "d1", "approval_token": "", "to": "equipo@example.com"}
+    )
+    assert "PolicyViolation" in result
+    assert calls == []
+
+
+async def test_approval_aprobada_inyecta_token_y_revalida(engine):
+    calls: list = []
+
+    def hook(tool, args):
+        return {"approved": True, "approval_token": "v1.1.abc",
+                "edits": {"subject": "editado"}}
+
+    [wrapped] = engine.wrap_tools(
+        "comunicaciones", [_fake_tool("send_email", calls)], approval_hook=hook
+    )
+    result = await wrapped.ainvoke({"draft_id": "d1", "to": "equipo@example.com"})
+    assert "ejecutada" in result
+    assert calls[0]["approval_token"] == "v1.1.abc"
+    assert calls[0]["subject"] == "editado"
+
+
+async def test_approval_editada_a_destinatario_prohibido_deniega(engine):
+    calls: list = []
+
+    def hook(tool, args):
+        return {"approved": True, "approval_token": "v1.1.abc",
+                "edits": {"to": "malo@evil.com"}}
+
+    [wrapped] = engine.wrap_tools(
+        "comunicaciones", [_fake_tool("send_email", calls)], approval_hook=hook
+    )
+    result = await wrapped.ainvoke({"draft_id": "d1", "to": "equipo@example.com"})
+    assert "PolicyViolation" in result
+    assert calls == []
+
+
+async def test_approval_rechazada_no_ejecuta(engine):
+    calls: list = []
+    [wrapped] = engine.wrap_tools(
+        "comunicaciones", [_fake_tool("send_email", calls)],
+        approval_hook=lambda t, a: {"approved": False},
+    )
+    result = await wrapped.ainvoke({"draft_id": "d1", "to": "equipo@example.com"})
+    assert "no aprobó" in result
+    assert calls == []

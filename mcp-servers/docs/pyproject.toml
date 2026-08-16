@@ -1,0 +1,16 @@
+[project]
+name = "agentmesh-mcp-docs"
+version = "0.1.0"
+description = "Servidor MCP de conversión y extracción de documentos"
+requires-python = ">=3.12"
+dependencies = [
+    "mcp==1.29.0",
+]
+
+[project.optional-dependencies]
+pandoc = ["pypandoc>=1.13"]
+dev = ["pytest==9.1.1", "pytest-asyncio==1.4.0", "ruff==0.16.1"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
