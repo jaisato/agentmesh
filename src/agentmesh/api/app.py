@@ -37,7 +37,7 @@ from agentmesh.api.schemas import (
     SessionHistory,
     SessionSummary,
 )
-from agentmesh.api.tokens import issue_approval_token
+from agentmesh.api.tokens import MESSAGE_FIELDS, issue_approval_token
 from agentmesh.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
@@ -209,10 +209,20 @@ def create_app(
 
         resume: dict[str, Any] = {"approved": bool(payload.approved)}
         if payload.approved:
-            draft_id = str((interrupt_payload.get("args") or {}).get("draft_id", ""))
+            args = interrupt_payload.get("args") or {}
+            draft_id = str(args.get("draft_id", ""))
+            edits = payload.edits or {}
+            # El token firma EXACTAMENTE el mensaje que el humano aprobó:
+            # lo que vio en el interrupt más sus ediciones. mcp-email
+            # recalcula el hash sobre lo que va a enviar y rechaza si difiere.
+            aprobado = {
+                field: edits.get(field, args.get(field))
+                for field in MESSAGE_FIELDS
+            }
             resume["approval_token"] = issue_approval_token(
-                draft_id, settings.approval_secret
+                draft_id, settings.approval_secret, message=aprobado
             )
+            resume["approved_args"] = aprobado
             if payload.edits:
                 resume["edits"] = payload.edits
 

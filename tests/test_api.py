@@ -136,7 +136,17 @@ def test_approve_emite_token_hmac_valido_y_reanuda():
     resume = command.resume
     assert resume["approved"] is True
     assert resume["edits"] == {"subject": "Nuevo"}
-    assert verify_approval_token(resume["approval_token"], "d-1", SECRET)
+    # El token firma el mensaje aprobado: lo que venía en el interrupt más
+    # la edición del humano.
+    aprobado = {"to": "equipo@example.com", "subject": "Nuevo", "body": "B"}
+    assert verify_approval_token(resume["approval_token"], "d-1", SECRET, message=aprobado)
+    # Y no vale para el asunto original ni para otro destinatario.
+    assert not verify_approval_token(
+        resume["approval_token"], "d-1", SECRET, message={**aprobado, "subject": "S"}
+    )
+    assert not verify_approval_token(
+        resume["approval_token"], "d-1", SECRET, message={**aprobado, "to": "malo@evil.tld"}
+    )
 
 
 def test_approve_sin_interrupt_pendiente_409():

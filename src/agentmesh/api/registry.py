@@ -18,7 +18,15 @@ class TaskRegistry:
 
     def register(self, thread_id: str, task: asyncio.Task) -> None:
         self._tasks[thread_id] = task
-        task.add_done_callback(lambda _t: self._tasks.pop(thread_id, None))
+
+        def _limpiar(finalizada: asyncio.Task) -> None:
+            # Solo desregistrar si la entrada sigue siendo ESTA task: si
+            # /approve o /resume ya registró otra para el mismo thread_id,
+            # borrar por clave desalojaba a la nueva y dejaba de verse.
+            if self._tasks.get(thread_id) is finalizada:
+                del self._tasks[thread_id]
+
+        task.add_done_callback(_limpiar)
 
     def cancel(self, thread_id: str) -> bool:
         """Cancela la task de la sesión. Devuelve False si no había ninguna."""

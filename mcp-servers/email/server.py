@@ -18,9 +18,12 @@ cambia ambos lados.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
+import json
 import os
+import re
 import sqlite3
 import time
 import uuid
@@ -64,27 +67,58 @@ def _db() -> sqlite3.Connection:
 # ----------------------------------------------------------------------
 # Verificación del token de aprobación (espejo de agentmesh/api/tokens.py)
 # ----------------------------------------------------------------------
-def _verify_token(token: str, draft_id: str) -> tuple[bool, str]:
+MESSAGE_FIELDS = ("to", "subject", "body")
+
+
+def _message_digest(message: dict[str, Any] | None) -> str:
+    """Hash canónico de los overrides que el token protege (espejo de tokens.py)."""
+    source = message or {}
+    canonical = {
+        field: None if source.get(field) is None else str(source[field])
+        for field in MESSAGE_FIELDS
+    }
+    payload = json.dumps(canonical, sort_keys=True, ensure_ascii=False)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _verify_token(
+    token: str, draft_id: str, message: dict[str, Any] | None = None
+) -> tuple[bool, str]:
     secret = os.getenv("AM_APPROVAL_SECRET", "")
-    ttl = int(os.getenv("AM_APPROVAL_TTL", "900"))
+    try:
+        ttl = int(os.getenv("AM_APPROVAL_TTL", "900"))
+    except ValueError:
+        return False, "AM_APPROVAL_TTL mal configurado en el servidor"
     if not secret:
         return False, "AM_APPROVAL_SECRET no configurado en el servidor"
     try:
         prefix, raw_ts, signature = (token or "").split(".")
         timestamp = int(raw_ts)
-    except ValueError:
+    except (ValueError, AttributeError):
         return False, "formato de token inválido"
-    if prefix != "v1":
+    if prefix != "v2":
         return False, "versión de token desconocida"
     now = int(time.time())
     if now - timestamp > ttl or timestamp - now > 60:
         return False, "token caducado"
     expected = hmac.new(
-        secret.encode(), f"{draft_id}.{timestamp}".encode(), hashlib.sha256
+        secret.encode(),
+        f"{draft_id}.{timestamp}.{_message_digest(message)}".encode(),
+        hashlib.sha256,
     ).hexdigest()
     if not hmac.compare_digest(expected, signature):
         return False, "firma HMAC inválida"
     return True, "ok"
+
+
+# Una dirección simple, sin comas ni caracteres de control: los saltos de
+# línea permitirían inyectar cabeceras y las comas convertirían un
+# destinatario en varios.
+_ADDRESS = re.compile(r"^[^\s,;:<>@]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+
+
+def _valid_address(raw: str) -> bool:
+    return bool(_ADDRESS.fullmatch((raw or "").strip()))
 
 
 def draft_email(to: str, subject: str, body: str) -> dict[str, Any]:
@@ -92,10 +126,10 @@ def draft_email(to: str, subject: str, body: str) -> dict[str, Any]:
 
     No envía nada: el envío requiere ``send_email`` con token aprobado.
     """
-    if "@" not in to:
+    if not _valid_address(to):
         return {"error": f"destinatario inválido: '{to}'"}
     draft_id = uuid.uuid4().hex[:12]
-    with _db() as conn:
+    with contextlib.closing(_db()) as conn, conn:
         conn.execute(
             "INSERT INTO drafts (draft_id, to_addr, subject, body, created_at)"
             " VALUES (?, ?, ?, ?, ?)",
@@ -124,28 +158,54 @@ def send_email(
     humano hizo durante la aprobación. En ``AM_DEMO_MODE=1`` no hay SMTP:
     se simula el envío (modo borrador de la demo pública).
     """
-    valid, reason = _verify_token(approval_token, draft_id)
+    # El token autoriza ESTE mensaje concreto: firma los overrides que
+    # acompañan a la llamada, así que colar un destinatario, asunto o cuerpo
+    # distinto del aprobado rompe la firma. Se verifica ANTES de tocar la base.
+    valid, reason = _verify_token(
+        approval_token, draft_id, {"to": to, "subject": subject, "body": body}
+    )
     if not valid:
         return {
             "error": f"envío RECHAZADO: {reason}",
             "draft_id": draft_id,
-            "detalle": "send_email exige un approval_token HMAC emitido tras aprobación humana.",
+            "detalle": (
+                "send_email exige un approval_token HMAC emitido tras "
+                "aprobación humana y ligado al mensaje aprobado."
+            ),
         }
 
-    with _db() as conn:
-        row = conn.execute(
-            "SELECT * FROM drafts WHERE draft_id = ?", (draft_id,)
-        ).fetchone()
-        if row is None:
-            return {"error": f"no existe el borrador '{draft_id}'"}
-        if row["status"] == "sent":
-            return {"error": f"el borrador '{draft_id}' ya fue enviado", "draft_id": draft_id}
+    with contextlib.closing(_db()) as conn:
+        with conn:
+            row = conn.execute(
+                "SELECT * FROM drafts WHERE draft_id = ?", (draft_id,)
+            ).fetchone()
+            if row is None:
+                return {"error": f"no existe el borrador '{draft_id}'"}
 
-        final_to = to or row["to_addr"]
-        final_subject = subject or row["subject"]
-        final_body = body or row["body"]
+            final_to = to or row["to_addr"]
+            final_subject = subject if subject is not None else row["subject"]
+            final_body = body if body is not None else row["body"]
+
+            if not _valid_address(final_to):
+                return {"error": f"destinatario inválido: '{final_to}'", "draft_id": draft_id}
+
+            # Reserva atómica del envío: dos llamadas concurrentes con el mismo
+            # token válido no pueden enviar las dos.
+            reserved = conn.execute(
+                "UPDATE drafts SET status = 'sending', to_addr = ?, subject = ?, body = ?"
+                " WHERE draft_id = ? AND status != 'sent'",
+                (final_to, final_subject, final_body, draft_id),
+            ).rowcount
+            if not reserved:
+                return {"error": f"el borrador '{draft_id}' ya fue enviado", "draft_id": draft_id}
 
         if os.getenv("AM_DEMO_MODE", "0") == "1":
+            sent_at = datetime.now(UTC).isoformat()
+            with conn:
+                conn.execute(
+                    "UPDATE drafts SET status = 'sent', sent_at = ? WHERE draft_id = ?",
+                    (sent_at, draft_id),
+                )
             return {
                 "status": "simulado",
                 "draft_id": draft_id,
@@ -161,19 +221,28 @@ def send_email(
         message["Subject"] = final_subject
         message.set_content(final_body)
         host = os.getenv("AM_SMTP_HOST", "localhost")
-        port = int(os.getenv("AM_SMTP_PORT", "1025"))
+        try:
+            port = int(os.getenv("AM_SMTP_PORT", "1025"))
+        except ValueError:
+            port = 1025
         try:
             with smtplib.SMTP(host, port, timeout=15) as smtp:
                 smtp.send_message(message)
         except OSError as exc:
+            # Libera la reserva para que se pueda reintentar.
+            with conn:
+                conn.execute(
+                    "UPDATE drafts SET status = 'draft' WHERE draft_id = ? AND status = 'sending'",
+                    (draft_id,),
+                )
             return {"error": f"SMTP {host}:{port} no disponible: {exc}", "draft_id": draft_id}
 
         sent_at = datetime.now(UTC).isoformat()
-        conn.execute(
-            "UPDATE drafts SET status = 'sent', sent_at = ?, to_addr = ?,"
-            " subject = ?, body = ? WHERE draft_id = ?",
-            (sent_at, final_to, final_subject, final_body, draft_id),
-        )
+        with conn:
+            conn.execute(
+                "UPDATE drafts SET status = 'sent', sent_at = ? WHERE draft_id = ?",
+                (sent_at, draft_id),
+            )
     return {"status": "sent", "draft_id": draft_id, "to": final_to, "sent_at": sent_at}
 
 
@@ -185,7 +254,7 @@ def list_drafts(status: str = "") -> dict[str, Any]:
         query += " WHERE status = ?"
         params = (status,)
     query += " ORDER BY created_at DESC LIMIT 50"
-    with _db() as conn:
+    with contextlib.closing(_db()) as conn:
         rows = [dict(row) for row in conn.execute(query, params).fetchall()]
     return {"drafts": rows, "total": len(rows)}
 

@@ -8,7 +8,7 @@ humana con token -> envío -> sintetizador.
 """
 
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.outputs import ChatGeneration, ChatResult
 from langchain_core.tools import StructuredTool
 from langgraph.checkpoint.memory import InMemorySaver
@@ -18,11 +18,26 @@ from agentmesh.config import Settings
 from agentmesh.graph.graph import build_graph
 
 
+def _tools_del_turno(messages) -> set[str]:
+    """Tools ya ejecutadas EN EL TURNO ACTUAL.
+
+    Mirar todo el historial hacía que, en el segundo mensaje de una sesión,
+    el fake creyera que ya había hecho su trabajo y no llamara a ninguna
+    tool: enmascaraba justo los bugs multivuelta que queremos cubrir.
+    """
+    ultimo_humano = max(
+        (i for i, m in enumerate(messages) if isinstance(m, HumanMessage)), default=-1
+    )
+    return {
+        m.name for m in messages[ultimo_humano + 1:] if isinstance(m, ToolMessage)
+    }
+
+
 class EmailFlowModel(GenericFakeChatModel):
     """Fake determinista: draft_email -> send_email -> respuesta final."""
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        tool_results = {m.name for m in messages if isinstance(m, ToolMessage)}
+        tool_results = _tools_del_turno(messages)
         if "draft_email" not in tool_results:
             message = AIMessage(content="", tool_calls=[{
                 "name": "draft_email", "id": "c1", "type": "tool_call",
@@ -141,7 +156,7 @@ class RealisticEmailModel(EmailFlowModel):
     """
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        tool_results = {m.name for m in messages if isinstance(m, ToolMessage)}
+        tool_results = _tools_del_turno(messages)
         if "draft_email" not in tool_results:
             return super()._generate(messages, stop, run_manager, **kwargs)
         if "send_email" not in tool_results:
@@ -237,10 +252,15 @@ async def test_segundo_turno_de_la_sesion_vuelve_a_enrutar(engine):
     segundo = await graph.ainvoke(
         {"messages": [("user", "Ahora redacta otro email al equipo con el resumen")]}, config
     )
-    estado = await graph.aget_state(config)
-    assert estado.values["routed_history"].count("comunicaciones") >= 1
     assert segundo.get("__interrupt__"), (
         "el segundo turno debería volver a pasar por el agente de comunicaciones"
+    )
+    await graph.ainvoke(Command(resume={"approved": False}), config)
+
+    estado = await graph.aget_state(config)
+    # Reiniciado por turno: una sola visita, no las acumuladas del anterior.
+    assert estado.values["routed_history"] == ["comunicaciones"], (
+        f"routed_history arrastra el turno anterior: {estado.values['routed_history']}"
     )
 
 

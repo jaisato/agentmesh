@@ -230,13 +230,21 @@ def run_static_analysis(path: str) -> dict[str, Any]:
 
     findings: list[dict[str, Any]] = []
     tools_used: list[str] = []
+    tools_failed: list[dict[str, str]] = []
     for name, runner in (("ruff", _run_ruff), ("bandit", _run_bandit), ("radon", _run_radon)):
-        if shutil.which(name):
-            try:
-                findings.extend(runner(root))
-                tools_used.append(name)
-            except (subprocess.SubprocessError, json.JSONDecodeError, OSError):
-                continue
+        if not shutil.which(name):
+            tools_failed.append({"tool": name, "motivo": "no instalado"})
+            continue
+        try:
+            findings.extend(runner(root))
+            tools_used.append(name)
+        except subprocess.TimeoutExpired:
+            # `SubprocessError` incluye `TimeoutExpired`: al tragarlo, un
+            # análisis que expiraba era indistinguible de uno limpio y el
+            # informe declaraba éxito con hallazgos ausentes.
+            tools_failed.append({"tool": name, "motivo": "tiempo de análisis agotado"})
+        except (subprocess.SubprocessError, json.JSONDecodeError, OSError) as exc:
+            tools_failed.append({"tool": name, "motivo": f"{type(exc).__name__}: {exc}"[:200]})
     basic = _basic_analysis(root)
     findings.extend(basic)
     tools_used.append("basic")
@@ -250,7 +258,14 @@ def run_static_analysis(path: str) -> dict[str, Any]:
             for sev in ("critical", "high", "medium", "low", "info")
         },
     }
-    return {"path": str(root), "tools": tools_used, "summary": summary, "findings": findings}
+    return {
+        "path": str(root),
+        "tools": tools_used,
+        "tools_fallidas": tools_failed,
+        "analisis_completo": not tools_failed,
+        "summary": summary,
+        "findings": findings,
+    }
 
 
 def propose_fixes(path: str, max_items: int = 10) -> dict[str, Any]:

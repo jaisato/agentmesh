@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import logging
 import re
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -116,17 +116,38 @@ def _parse_decision(raw: str) -> RouterDecision:
     return RouterDecision.model_validate(data)
 
 
+def _artifacts_summary(artifacts: dict[str, Any] | None, limit: int = 1200) -> str:
+    """Resumen compacto de lo que ya produjeron las tools en este turno."""
+    if not artifacts:
+        return "Ninguna tool ha producido resultados todavía."
+    lines: list[str] = []
+    for agent, items in artifacts.items():
+        for item in items if isinstance(items, list) else [items]:
+            tool = item.get("tool", "?") if isinstance(item, dict) else "?"
+            content = str(item.get("content", "") if isinstance(item, dict) else item)
+            lines.append(f"- [{agent}/{tool}] {content[:200]}")
+    summary = "\n".join(lines)
+    return summary[:limit]
+
+
 async def route(
     text: str,
     settings: Settings,
     *,
     visited: list[str] | None = None,
+    artifacts: dict[str, Any] | None = None,
     use_llm: bool = True,
 ) -> RouterDecision:
     """Decide el siguiente agente. LLM con salida estructurada; fallback a reglas."""
     if use_llm:
         try:
-            context = f"Agentes ya ejecutados en este turno: {visited or 'ninguno'}."
+            # El prompt del sistema promete que el router ve los resultados de
+            # tools ya obtenidos; hay que dárselos de verdad, o su instrucción
+            # de «elige el otro agente si queda trabajo» no puede cumplirse.
+            context = (
+                f"Agentes ya ejecutados en este turno: {visited or 'ninguno'}.\n"
+                f"Resultados obtenidos hasta ahora:\n{_artifacts_summary(artifacts)}"
+            )
             raw = await acomplete(
                 [
                     {"role": "system", "content": ROUTER_SYSTEM_PROMPT},

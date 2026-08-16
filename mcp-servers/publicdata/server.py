@@ -91,15 +91,21 @@ async def get_weather_forecast(lat: float, lon: float, days: int = 3) -> dict[st
     daily = data.get("daily") or {}
     if not daily.get("time"):
         return {"error": "respuesta de Open-Meteo sin datos diarios"}
+
+    def serie(clave: str, i: int) -> Any:
+        """Indexa con seguridad: una serie ausente o corta no debe reventar."""
+        valores = daily.get(clave) or []
+        return valores[i] if i < len(valores) else None
+
     forecast = [
         {
             "date": daily["time"][i],
-            "t_max_c": daily.get("temperature_2m_max", [None] * days)[i],
-            "t_min_c": daily.get("temperature_2m_min", [None] * days)[i],
-            "prob_precipitacion_pct": daily.get("precipitation_probability_max", [None] * days)[i],
-            "precipitacion_mm": daily.get("precipitation_sum", [None] * days)[i],
-            "viento_max_kmh": daily.get("wind_speed_10m_max", [None] * days)[i],
-            "weather_code": daily.get("weather_code", [None] * days)[i],
+            "t_max_c": serie("temperature_2m_max", i),
+            "t_min_c": serie("temperature_2m_min", i),
+            "prob_precipitacion_pct": serie("precipitation_probability_max", i),
+            "precipitacion_mm": serie("precipitation_sum", i),
+            "viento_max_kmh": serie("wind_speed_10m_max", i),
+            "weather_code": serie("weather_code", i),
         }
         for i in range(len(daily["time"]))
     ]
@@ -151,8 +157,13 @@ async def get_electricity_prices(date: str = "") -> dict[str, Any]:
     ]
     if not prices:
         return {"error": "REE devolvió la serie PVPC vacía para esa fecha"}
-    cheapest = min(prices, key=lambda p: p["eur_mwh"] or float("inf"))
-    priciest = max(prices, key=lambda p: p["eur_mwh"] or float("-inf"))
+    # Ojo con `valor or inf`: un precio de 0.0 EUR/MWh es falsy y salía como
+    # la hora MÁS CARA. En España los precios cero y negativos son reales.
+    con_valor = [p for p in prices if p["eur_mwh"] is not None]
+    if not con_valor:
+        return {"error": "REE devolvió la serie PVPC sin valores numéricos"}
+    cheapest = min(con_valor, key=lambda p: p["eur_mwh"])
+    priciest = max(con_valor, key=lambda p: p["eur_mwh"])
     return {
         "date": day.isoformat(),
         "unidad": "EUR/MWh",

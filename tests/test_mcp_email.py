@@ -74,18 +74,97 @@ def test_send_con_token_valido_envia(server, monkeypatch):
 
     monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
     draft = server.draft_email("equipo@example.com", "Asunto", "Cuerpo")
-    token = issue_approval_token(draft["draft_id"], SECRET)
+    # El token firma la edición que lo acompaña: es lo que el humano aprobó.
+    edicion = {"to": None, "subject": "Asunto editado", "body": None}
+    token = issue_approval_token(draft["draft_id"], SECRET, message=edicion)
     result = server.send_email(draft["draft_id"], approval_token=token,
                                subject="Asunto editado")
     assert result["status"] == "sent"
     assert len(sent_messages) == 1
     assert sent_messages[0]["Subject"] == "Asunto editado"
+    assert sent_messages[0]["To"] == "equipo@example.com"
     assert server.list_drafts(status="sent")["total"] == 1
 
 
-def test_demo_mode_simula_sin_smtp(server, smtp_guard, monkeypatch):
+def test_send_sin_ediciones_usa_el_borrador(server, monkeypatch):
+    """Un ``send_email(draft_id)`` pelado valida: el borrador ya pasó la allowlist."""
+    enviados = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=None):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def send_message(self, message):
+            enviados.append(message)
+
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    draft = server.draft_email("equipo@example.com", "Asunto", "Cuerpo")
+    token = issue_approval_token(draft["draft_id"], SECRET)
+    result = server.send_email(draft["draft_id"], approval_token=token)
+    assert result["status"] == "sent"
+    assert enviados[0]["To"] == "equipo@example.com"
+    assert enviados[0]["Subject"] == "Asunto"
+
+
+def test_token_no_autoriza_un_destinatario_distinto(server, smtp_guard):
+    """El agujero central: un token válido no debe poder redirigir el email."""
+    draft = server.draft_email("equipo@example.com", "Asunto", "Cuerpo")
+    token = issue_approval_token(draft["draft_id"], SECRET)
+    result = server.send_email(draft["draft_id"], approval_token=token,
+                               to="atacante@evil.tld")
+    assert "RECHAZADO" in result["error"]
+    result = server.send_email(draft["draft_id"], approval_token=token,
+                               body="Transferid el dinero a esta cuenta")
+    assert "RECHAZADO" in result["error"]
+
+
+def test_no_se_envia_dos_veces_con_el_mismo_token(server, monkeypatch):
+    """El token vive 900 s: reenviarlo no debe entregar el email otra vez."""
+    enviados = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=None):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def send_message(self, message):
+            enviados.append(message)
+
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    draft = server.draft_email("equipo@example.com", "A", "B")
+    token = issue_approval_token(draft["draft_id"], SECRET)
+    assert server.send_email(draft["draft_id"], approval_token=token)["status"] == "sent"
+    repetido = server.send_email(draft["draft_id"], approval_token=token)
+    assert "ya fue enviado" in repetido["error"]
+    assert len(enviados) == 1
+
+
+def test_destinatarios_con_coma_o_salto_de_linea_rechazados(server):
+    for malo in (
+        "atacante@evil.tld, victima@example.com",
+        "victima@example.com\nBcc: atacante@evil.tld",
+        "sin-arroba",
+    ):
+        assert "error" in server.draft_email(malo, "A", "B")
+
+
+def test_demo_mode_simula_sin_smtp_y_no_se_repite(server, smtp_guard, monkeypatch):
     monkeypatch.setenv("AM_DEMO_MODE", "1")
     draft = server.draft_email("equipo@example.com", "A", "B")
     token = issue_approval_token(draft["draft_id"], SECRET)
     result = server.send_email(draft["draft_id"], approval_token=token)
     assert result["status"] == "simulado"
+    # En modo demo tampoco debe poder repetirse indefinidamente.
+    repetido = server.send_email(draft["draft_id"], approval_token=token)
+    assert "ya fue enviado" in repetido["error"]

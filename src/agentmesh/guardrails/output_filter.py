@@ -21,13 +21,17 @@ PII_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
         "[IBAN-REDACTADO]",
     ),
     (
+        # Cuantificadores acotados a propósito: con `[\w.+-]+` el patrón era
+        # O(n²) por backtracking y 80 KB de texto adversarial («a.a.a…@»)
+        # costaban ~11 s de CPU. Los límites cubren de sobra el RFC 5321
+        # (64 caracteres de parte local, 255 de dominio).
         "email",
-        re.compile(r"\b[\w.+-]+@[\w-]+\.[\w.-]{2,}\b"),
+        re.compile(r"\b[\w.+-]{1,64}@[\w-]{1,63}\.[\w.-]{2,63}\b"),
         "[EMAIL-REDACTADO]",
     ),
     (
         "dni_nif",
-        re.compile(r"\b\d{8}\s?-?\s?[A-HJ-NP-TV-Z]\b"),
+        re.compile(r"\b\d{8}\s?-?\s?[A-HJ-NP-TV-Z]\b", re.IGNORECASE),
         "[DNI-REDACTADO]",
     ),
     (
@@ -36,8 +40,9 @@ PII_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
         "[NIE-REDACTADO]",
     ),
     (
+        # Los móviles españoles empiezan por 6 o 7 desde 2019; los fijos, por 8 o 9.
         "telefono",
-        re.compile(r"(?<!\d)(?:\+34[\s.-]?)?(?:[689]\d{2})[\s.-]?\d{3}[\s.-]?\d{3}(?!\d)"),
+        re.compile(r"(?<!\d)(?:\+34[\s.-]?)?(?:[6789]\d{2})[\s.-]?\d{3}[\s.-]?\d{3}(?!\d)"),
         "[TELEFONO-REDACTADO]",
     ),
 ]

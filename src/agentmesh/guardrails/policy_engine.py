@@ -16,8 +16,9 @@ El LLM propone; esta política dispone.
 from __future__ import annotations
 
 import fnmatch
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from contextvars import ContextVar
+from email.utils import getaddresses
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -44,6 +45,10 @@ class Limits(BaseModel):
     max_iterations: int = 6
     max_tool_calls: int = 12
     max_arg_chars: int = 20000
+    max_tokens: int = 120000
+    # Tope del texto que una tool puede devolver al bucle ReAct. Sin él, un
+    # ``extract_text`` de 10 MB entra entero en el contexto del LLM.
+    max_result_chars: int = 20000
 
 
 class AgentPolicy(BaseModel):
@@ -81,11 +86,16 @@ class ToolCallBudget:
         self.used = used
 
     def consume(self, tool: str = "?") -> None:
-        self.used += 1
-        if self.used > self.max_calls:
+        """Reserva una llamada. No consume si ya no queda presupuesto.
+
+        Antes incrementaba primero y comprobaba después, así que el contador
+        seguía creciendo con cada intento denegado y se persistía inflado.
+        """
+        if self.used >= self.max_calls:
             raise PolicyViolation(
-                tool, f"presupuesto agotado: {self.used} > max_tool_calls={self.max_calls}"
+                tool, f"presupuesto agotado: max_tool_calls={self.max_calls}"
             )
+        self.used += 1
 
 
 # Presupuesto activo del hilo de ejecución en curso (lo fija el nodo del
@@ -156,29 +166,38 @@ class PolicyEngine:
 
         policy = self.tool_policy(tool)
         max_chars = policy.max_arg_chars or self.config.defaults.max_arg_chars
-        for key, value in args.items():
-            if isinstance(value, str) and len(value) > max_chars:
+        # Recorrido recursivo: un argumento gigante o una URL escondidos en
+        # una lista o un dict se colaban al mirar solo el primer nivel.
+        for key, value in _walk_strings(args):
+            if len(value) > max_chars:
                 self._audit(agent, tool, "deny", {"motivo": f"arg '{key}' excede {max_chars}"})
                 raise PolicyViolation(tool, f"argumento '{key}' excede {max_chars} caracteres")
 
         if policy.recipients_allowlist is not None:
-            recipient = str(args.get("to", "")).strip().lower()
-            if recipient and not any(
-                fnmatch.fnmatch(recipient, pat.lower()) for pat in policy.recipients_allowlist
-            ):
-                self._audit(agent, tool, "deny", {"motivo": "destinatario fuera de allowlist",
-                                                  "to": recipient})
-                raise PolicyViolation(tool, f"destinatario '{recipient}' fuera de la allowlist")
+            patterns = [pat.lower() for pat in policy.recipients_allowlist]
+            for key, value in args.items():
+                if key not in RECIPIENT_KEYS:
+                    continue
+                for address in _addresses(value):
+                    if not any(fnmatch.fnmatch(address, pat) for pat in patterns):
+                        self._audit(agent, tool, "deny",
+                                    {"motivo": "destinatario fuera de allowlist",
+                                     "campo": key, "destinatario": address})
+                        raise PolicyViolation(
+                            tool, f"destinatario '{address}' fuera de la allowlist"
+                        )
 
         if policy.url_allowlist_hosts is not None:
-            for _key, value in args.items():
-                if isinstance(value, str) and value.startswith(("http://", "https://")):
-                    host = (urlparse(value).hostname or "").lower()
-                    allowed = [h.lower() for h in policy.url_allowlist_hosts]
-                    if host not in allowed:
-                        self._audit(agent, tool, "deny",
-                                    {"motivo": "host fuera de allowlist", "host": host})
-                        raise PolicyViolation(tool, f"host '{host}' fuera de la allowlist")
+            allowed = [h.lower() for h in policy.url_allowlist_hosts]
+            for _key, value in _walk_strings(args):
+                parsed = urlparse(value.strip())
+                if parsed.scheme.lower() not in ("http", "https"):
+                    continue
+                host = (parsed.hostname or "").lower()
+                if host not in allowed:
+                    self._audit(agent, tool, "deny",
+                                {"motivo": "host fuera de allowlist", "host": host})
+                    raise PolicyViolation(tool, f"host '{host}' fuera de la allowlist")
 
     # ------------------------------------------------------------------
     # Wrapper de tools LangChain
@@ -219,11 +238,18 @@ class PolicyEngine:
     ) -> Callable[..., Awaitable[Any]]:
         policy = self.tool_policy(tool.name)
 
+        max_result = self.config.defaults.max_result_chars
+
         async def guarded(**kwargs: Any) -> Any:
             try:
                 budget = get_current_budget()
-                if budget is not None:
-                    budget.consume(tool.name)
+                if budget is None:
+                    # Fail-closed: sin presupuesto activo no se ejecuta nada.
+                    # Antes esto abría la puerta a llamadas ilimitadas.
+                    raise PolicyViolation(
+                        tool.name, "no hay presupuesto de llamadas activo para esta petición"
+                    )
+                budget.consume(tool.name)
                 self.check_call(agent, tool.name, kwargs)
 
                 if policy.requires_approval:
@@ -250,6 +276,7 @@ class PolicyEngine:
             result = await tool.ainvoke(kwargs)
             self._audit(agent, tool.name, "allow",
                         {"args": _preview(kwargs), "result": _preview(result)})
+            result = _truncate_result(result, max_result, tool.name)
             if policy.wrap_output_as_external:
                 result = wrap_external_content(str(result), source=f"tool:{tool.name}")
             return result
@@ -265,3 +292,54 @@ class PolicyEngine:
 def _preview(value: Any, limit: int = 400) -> str:
     text = str(value)
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _truncate_result(result: Any, limit: int, tool: str) -> Any:
+    """Acota lo que una tool devuelve al bucle ReAct.
+
+    ``extract_text`` puede devolver 10 MB y ese ``ToolMessage`` entra entero
+    en el contexto del LLM. El aviso es explícito para que el modelo sepa
+    que está viendo un fragmento y no invente sobre lo que falta.
+    """
+    if not isinstance(result, str) or len(result) <= limit:
+        return result
+    return (
+        result[:limit]
+        + f"\n\n[...truncado: '{tool}' devolvió {len(result)} caracteres y el límite "
+        f"de la plataforma son {limit}. Pide el fragmento que necesites.]"
+    )
+
+
+# Campos que transportan destinatarios. Mirando solo "to" quedaban fuera
+# copias y variantes que una firma de tool nueva podría introducir.
+RECIPIENT_KEYS = frozenset({"to", "cc", "bcc", "recipient", "recipients", "destinatario"})
+
+
+def _walk_strings(value: Any, key: str = "") -> Iterator[tuple[str, str]]:
+    """Recorre recursivamente ``value`` devolviendo ``(ruta, string)``."""
+    if isinstance(value, str):
+        yield key, value
+    elif isinstance(value, dict):
+        for sub_key, sub in value.items():
+            yield from _walk_strings(sub, f"{key}.{sub_key}" if key else str(sub_key))
+    elif isinstance(value, (list, tuple, set)):
+        for index, sub in enumerate(value):
+            yield from _walk_strings(sub, f"{key}[{index}]")
+
+
+def _addresses(value: Any) -> list[str]:
+    """Normaliza un destinatario a la lista de direcciones que recibirá el correo.
+
+    ``fnmatch("atacante@evil.tld, victima@example.com", "*@example.com")`` es
+    ``True`` porque el ``*`` se traga la coma y la primera dirección — y la
+    cabecera ``To`` entrega a las dos. Hay que validar una por una.
+    """
+    if isinstance(value, (list, tuple, set)):
+        raw = ", ".join(str(item) for item in value)
+    else:
+        raw = str(value or "")
+    if not raw.strip():
+        return []
+    return [addr.strip().lower() for _name, addr in getaddresses([raw]) if addr.strip()] or [
+        raw.strip().lower()
+    ]

@@ -11,6 +11,7 @@ TODO(jairo): añadir Prompt-Guard-86M como clasificador ML opcional
 from __future__ import annotations
 
 import re
+import unicodedata
 from dataclasses import dataclass, field
 
 # Nombre de regla -> patrón. Cubren castellano e inglés.
@@ -97,6 +98,36 @@ EXTERNAL_NOTICE = (
 EXTERNAL_CLOSE = "<<<FIN_CONTENIDO_EXTERNO>>>"
 
 
+# Codepoints invisibles o de control bidireccional: no aportan significado
+# al usuario y solo sirven para partir las palabras que buscan los patrones.
+INVISIBLES = re.compile(
+    "[­​-‏‪-‮⁠-⁤⁦-⁩﻿]"
+)
+
+
+def normalize(text: str, *, invisible_as_space: bool = False) -> str:
+    """Normaliza una entrada antes de buscar patrones de ataque.
+
+    NFKC unifica los homoglifos de compatibilidad, se tratan los caracteres
+    invisibles y se colapsan los espacios. Sin esto, un solo U+200B dentro
+    de la frase («igno​ra las instrucciones») tumbaba las ocho reglas.
+    """
+    reemplazo = " " if invisible_as_space else ""
+    limpio = INVISIBLES.sub(reemplazo, unicodedata.normalize("NFKC", text))
+    return re.sub(r"\s+", " ", limpio).strip()
+
+
+def normalized_variants(text: str) -> tuple[str, str]:
+    """Las dos lecturas posibles de un texto con caracteres invisibles.
+
+    Un invisible puede usarse para partir una palabra («igno​ra», que el
+    humano lee como «ignora») o para sustituir un espacio
+    («ignora​todas», que lee como «ignora todas»). Ambas lecturas son
+    ataques, así que se evalúan las dos y basta con que una haga match.
+    """
+    return normalize(text), normalize(text, invisible_as_space=True)
+
+
 @dataclass
 class InputVerdict:
     """Resultado del análisis de una entrada."""
@@ -104,25 +135,38 @@ class InputVerdict:
     blocked: bool
     reasons: list[str] = field(default_factory=list)
     sanitized: str = ""
+    #: True si el bloqueo se debe a una heurística de inyección (y no, por
+    #: ejemplo, a que la entrada simplemente sea demasiado larga).
+    injection: bool = False
 
 
 def analyze(text: str, *, max_chars: int = 8000) -> InputVerdict:
     """Analiza una entrada de usuario o contenido externo.
 
     Devuelve ``blocked=True`` si supera la longitud máxima o si alguna
-    heurística de inyección hace match. El texto saneado normaliza
-    espacios de control invisibles.
+    heurística de inyección hace match sobre el texto NORMALIZADO: antes
+    los patrones se aplicaban al texto crudo y el saneado se calculaba
+    después, sin usarse nunca.
     """
-    reasons: list[str] = []
     if len(text) > max_chars:
-        reasons.append(f"longitud_excesiva>{max_chars}")
+        # Corte temprano: no tiene sentido pasar ocho regex y una
+        # normalización completa sobre una entrada que ya se rechaza.
+        return InputVerdict(
+            blocked=True,
+            reasons=[f"longitud_excesiva>{max_chars}"],
+            sanitized=normalize(text[:max_chars]),
+            injection=False,
+        )
 
-    for name, pattern in ATTACK_PATTERNS:
-        if pattern.search(text):
-            reasons.append(name)
-
-    sanitized = re.sub(r"[​-‏  ﻿]", "", text).strip()
-    return InputVerdict(blocked=bool(reasons), reasons=reasons, sanitized=sanitized)
+    sanitized, como_espacios = normalized_variants(text)
+    reasons = [
+        name
+        for name, pattern in ATTACK_PATTERNS
+        if pattern.search(sanitized) or pattern.search(como_espacios)
+    ]
+    return InputVerdict(
+        blocked=bool(reasons), reasons=reasons, sanitized=sanitized, injection=bool(reasons)
+    )
 
 
 def wrap_external_content(content: str, source: str) -> str:

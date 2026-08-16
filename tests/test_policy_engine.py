@@ -7,7 +7,21 @@ from agentmesh.guardrails.policy_engine import (
     PolicyEngine,
     PolicyViolation,
     ToolCallBudget,
+    reset_current_budget,
+    set_current_budget,
 )
+
+
+@pytest.fixture(autouse=True)
+def presupuesto_activo():
+    """Los wrappers exigen presupuesto activo (fail-closed).
+
+    En producción lo fija el nodo del agente antes de invocar el subgrafo;
+    al probar los wrappers sueltos hay que replicarlo.
+    """
+    token = set_current_budget(ToolCallBudget(max_calls=50))
+    yield
+    reset_current_budget(token)
 
 
 def test_tools_permitidas_por_agente(engine):

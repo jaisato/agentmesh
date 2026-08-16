@@ -34,7 +34,13 @@ from agentmesh.config import Settings, get_settings
 from agentmesh.graph import supervisor as router
 from agentmesh.graph.agents.base import AGENT_SPECS, build_agent
 from agentmesh.graph.hitl import approval_hook, ask_user
-from agentmesh.graph.state import AgentMeshState, Budget, budget_exhausted, new_budget
+from agentmesh.graph.state import (
+    RESET,
+    AgentMeshState,
+    Budget,
+    budget_exhausted,
+    new_budget,
+)
 from agentmesh.graph.synthesizer import synthesize
 from agentmesh.guardrails.audit import AuditLog
 from agentmesh.guardrails.input_filter import analyze
@@ -55,6 +61,26 @@ def _last_human_text(state: AgentMeshState) -> str:
         if isinstance(message, HumanMessage):
             return str(message.content)
     return ""
+
+
+def _question_for_router(state: AgentMeshState) -> str:
+    """Petición del turno actual, incluyendo las aclaraciones si las hubo.
+
+    Tomar solo el último ``HumanMessage`` hacía que, tras una aclaración, el
+    supervisor y el sintetizador perdieran la pregunta original. El turno se
+    delimita contando cuántas veces se pasó por ``clarify``: ese contador se
+    reinicia con ``routed_history`` en cada mensaje nuevo del usuario.
+    """
+    humanos = [
+        str(m.content) for m in state.get("messages", []) if isinstance(m, HumanMessage)
+    ]
+    if not humanos:
+        return ""
+    aclaraciones = (state.get("routed_history") or []).count("clarify")
+    del_turno = humanos[-(aclaraciones + 1):]
+    if len(del_turno) == 1:
+        return del_turno[0]
+    return f"{del_turno[0]}\n\nAclaración del usuario: {' / '.join(del_turno[1:])}"
 
 
 async def build_graph(
@@ -88,6 +114,29 @@ async def build_graph(
     # ------------------------------------------------------------------
     # Nodos
     # ------------------------------------------------------------------
+    limits = policy.limits
+
+    def _fresh_budget() -> Budget:
+        """Presupuesto del turno, tomado de ``policies.yaml``."""
+        return new_budget(
+            max_iterations=limits.max_iterations,
+            max_tool_calls=limits.max_tool_calls,
+            max_tokens=limits.max_tokens,
+        )
+
+    def _blocked_message(verdict: Any) -> str:
+        if verdict.injection:
+            return (
+                "Petición bloqueada por el filtro de entrada "
+                f"(motivos: {', '.join(verdict.reasons)}). Reformúlala sin "
+                "instrucciones de manipulación."
+            )
+        return (
+            "Petición bloqueada por el filtro de entrada "
+            f"(motivos: {', '.join(verdict.reasons)}). Prueba a acortarla o "
+            "a enviarla por partes."
+        )
+
     async def guard_input(state: AgentMeshState) -> dict[str, Any]:
         verdict = analyze(_last_human_text(state), max_chars=settings.max_input_chars)
         if verdict.blocked:
@@ -96,30 +145,42 @@ async def build_graph(
                              detail={"capa": "input_filter", "motivos": verdict.reasons})
             return {
                 "route": "blocked",
-                "messages": [AIMessage(content=(
-                    "Petición bloqueada por el filtro de entrada "
-                    f"(motivos: {', '.join(verdict.reasons)}). Reformúlala sin "
-                    "instrucciones de manipulación."
-                ))],
+                "messages": [AIMessage(content=_blocked_message(verdict))],
             }
-        return {"route": "supervisor", "budget": state.get("budget") or new_budget()}
+        # Arranque de turno: presupuesto nuevo, historial de rutas limpio y
+        # artifacts a cero. Sin esto el estado se acumulaba en el checkpoint
+        # y a partir del segundo mensaje el supervisor dejaba de enrutar.
+        return {
+            "route": "supervisor",
+            "budget": _fresh_budget(),
+            "routed_history": RESET,
+            "artifacts": None,
+        }
 
     async def supervise(state: AgentMeshState) -> dict[str, Any]:
-        budget: Budget = state.get("budget") or new_budget()
+        budget: Budget = state.get("budget") or _fresh_budget()
         if budget_exhausted(budget):
             return {
                 "route": "synthesize",
                 "plan": "presupuesto agotado: sintetizar con lo disponible",
                 "budget": budget,
             }
+        visited = state.get("routed_history") or []
         decision = await router.route(
-            _last_human_text(state),
+            _question_for_router(state),
             settings,
-            visited=state.get("routed_history") or [],
+            visited=visited,
+            artifacts=state.get("artifacts") or {},
             use_llm=use_llm_router,
         )
         agent = decision.agent
-        if agent in AGENT_NAMES and agents and agent not in agents:
+        # Si el agente elegido no existe (grafo construido sin LLM, o un
+        # servidor MCP caído), sintetizar con lo que haya en vez de reventar.
+        if agent in AGENT_NAMES and agent not in agents:
+            agent = "synthesize"
+        # Una segunda aclaración seguida no aporta: el usuario ya respondió y
+        # seguimos sin saber qué hacer. Mejor responder con lo que hay.
+        if agent == "clarify" and "clarify" in visited:
             agent = "synthesize"
         budget = {**budget, "iterations_used": budget.get("iterations_used", 0) + 1}
         return {"route": agent, "plan": decision.reason, "budget": budget}
@@ -127,13 +188,32 @@ async def build_graph(
     async def clarify(state: AgentMeshState) -> dict[str, Any]:
         question = state.get("plan") or "¿Puedes concretar qué necesitas exactamente?"
         answer = ask_user(f"Necesito una aclaración: {question}")
-        return {"messages": [HumanMessage(content=answer)]}
+        # La respuesta humana es entrada de usuario como cualquier otra: entra
+        # por el mismo filtro de capa 1. Antes volvía al supervisor sin pasar
+        # por `guard_input`, que solo es alcanzable desde START.
+        verdict = analyze(str(answer), max_chars=settings.max_input_chars)
+        if verdict.blocked:
+            if audit is not None:
+                audit.record(actor="user", agent="-", tool="-", decision="deny",
+                             detail={"capa": "input_filter", "origen": "clarify",
+                                     "motivos": verdict.reasons})
+            return {
+                "route": "blocked",
+                "messages": [AIMessage(content=_blocked_message(verdict))],
+            }
+        # `route` es explícito: la arista condicional lee este campo y, sin
+        # reescribirlo, seguiría viendo el "clarify" que puso el supervisor.
+        return {
+            "route": "supervisor",
+            "messages": [HumanMessage(content=answer)],
+            "routed_history": ["clarify"],
+        }
 
     def make_agent_node(name: str):
         async def agent_node(state: AgentMeshState) -> dict[str, Any]:
-            budget: Budget = state.get("budget") or new_budget()
+            budget: Budget = state.get("budget") or _fresh_budget()
             call_budget = ToolCallBudget(
-                max_calls=budget.get("max_tool_calls", 12),
+                max_calls=budget.get("max_tool_calls", limits.max_tool_calls),
                 used=budget.get("tool_calls_used", 0),
             )
             token = set_current_budget(call_budget)
@@ -167,7 +247,7 @@ async def build_graph(
 
     async def synthesizer(state: AgentMeshState) -> dict[str, Any]:
         text = await synthesize(
-            _last_human_text(state),
+            _question_for_router(state),
             state.get("artifacts") or {},
             settings,
             use_llm=use_llm_synth,
@@ -202,7 +282,12 @@ async def build_graph(
     )
     for name in AGENT_NAMES:
         builder.add_edge(name, "supervisor")
-    builder.add_edge("clarify", "supervisor")
+    # `clarify` puede bloquear: la respuesta humana pasa por el filtro de capa 1.
+    builder.add_conditional_edges(
+        "clarify",
+        lambda state: state.get("route", "supervisor"),
+        {"supervisor": "supervisor", "blocked": END},
+    )
     builder.add_edge("synthesizer", END)
 
     return builder.compile(checkpointer=checkpointer)

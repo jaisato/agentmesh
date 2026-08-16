@@ -63,18 +63,24 @@ class _HTMLTextExtractor(html.parser.HTMLParser):
     def __init__(self) -> None:
         super().__init__()
         self._chunks: list[str] = []
-        self._skip_depth = 0
+        self._skip: list[str] = []
 
     def handle_starttag(self, tag: str, attrs: Any) -> None:
         if tag in self.SKIP:
-            self._skip_depth += 1
+            self._skip.append(tag)
+
+    def handle_startendtag(self, tag: str, attrs: Any) -> None:
+        # `<script/>` abre y cierra a la vez: no debe dejar el saltado abierto.
+        return None
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in self.SKIP and self._skip_depth:
-            self._skip_depth -= 1
+        # Cerrar por nombre, no por profundidad: un `<script>` sin cerrar
+        # descartaba en silencio el resto del documento.
+        if tag in self._skip:
+            del self._skip[self._skip.index(tag):]
 
     def handle_data(self, data: str) -> None:
-        if not self._skip_depth and data.strip():
+        if not self._skip and data.strip():
             self._chunks.append(data.strip())
 
     @property
@@ -101,6 +107,12 @@ def convert_document(path_in: str, formato_destino: str) -> dict[str, Any]:
         return {"error": f"fichero supera el límite de {_max_bytes() // (1024 * 1024)} MB"}
 
     target = source.with_suffix(f".{formato}")
+    if target == source:
+        return {"error": f"el fichero ya está en formato '{formato}'"}
+    if target.exists():
+        # Nunca pisar en silencio: el workdir se comparte con el contenedor
+        # de la app y el original podría ser el único ejemplar.
+        target = target.with_name(f"{source.stem}-convertido.{formato}")
     pandoc_format = {"md": "markdown", "txt": "plain"}.get(formato, formato)
     try:
         try:
