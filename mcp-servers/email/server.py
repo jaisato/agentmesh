@@ -26,7 +26,6 @@ import os
 import re
 import sqlite3
 import time
-import uuid
 from datetime import UTC, datetime
 from email.message import EmailMessage
 from pathlib import Path
@@ -128,31 +127,49 @@ def draft_email(to: str, subject: str, body: str) -> dict[str, Any]:
     """
     if not _valid_address(to):
         return {"error": f"destinatario inválido: '{to}'"}
-    draft_id = uuid.uuid4().hex[:12]
+    # Idempotente: el mismo (to, subject, body) devuelve SIEMPRE el mismo
+    # draft_id. Sin esto, un modelo que redacta en bucle acumulaba un
+    # borrador nuevo por intento y nunca recibía la señal «ya está, ahora
+    # envíalo». `INSERT OR IGNORE` no pisa un borrador ya enviado.
+    firma = f"{to}\x00{subject}\x00{body}".encode()
+    draft_id = hashlib.sha256(firma).hexdigest()[:12]
     with contextlib.closing(_db()) as conn, conn:
-        conn.execute(
-            "INSERT INTO drafts (draft_id, to_addr, subject, body, created_at)"
+        cur = conn.execute(
+            "INSERT OR IGNORE INTO drafts (draft_id, to_addr, subject, body, created_at)"
             " VALUES (?, ?, ?, ?, ?)",
             (draft_id, to, subject, body, datetime.now(UTC).isoformat()),
         )
+        ya_existia = cur.rowcount == 0
     return {
         "draft_id": draft_id,
         "to": to,
         "subject": subject,
         "body": body,
         "status": "draft",
-        "nota": "Borrador creado. Enviar exige aprobación humana (approval_token).",
+        "nota": (
+            "Este borrador ya existía; NO lo vuelvas a redactar. "
+            "Llama a send_email(draft_id) para pedir la aprobación."
+            if ya_existia
+            else "Borrador creado. Ahora llama a send_email(draft_id) para pedir la aprobación."
+        ),
     }
 
 
 def send_email(
     draft_id: str,
-    approval_token: str,
+    approval_token: str = "",
     to: str | None = None,
     subject: str | None = None,
     body: str | None = None,
 ) -> dict[str, Any]:
     """Envía un borrador por SMTP SOLO con ``approval_token`` válido.
+
+    ``approval_token`` NO lo aporta el modelo: es opcional en la firma a
+    propósito. El agente llama a ``send_email(draft_id=...)`` y el wrapper
+    del policy engine lo inyecta tras la aprobación humana. Si fuera
+    obligatorio en el esquema, el modelo no podría invocar la tool —no tiene
+    forma de rellenar un campo que solo existe después de aprobar— y acababa
+    redactando borradores sin fin en vez de pedir el envío.
 
     ``to``/``subject``/``body`` opcionales aplican las ediciones que el
     humano hizo durante la aprobación. En ``AM_DEMO_MODE=1`` no hay SMTP:

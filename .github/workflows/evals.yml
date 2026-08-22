@@ -17,7 +17,7 @@ concurrency:
 
 jobs:
   tool-eval:
-    # Necesita el LLM local (Ollama con qwen3:8b) -> runner propio con GPU.
+    # Necesita el LLM local (Ollama con qwen2.5:7b-instruct) -> runner propio con GPU.
     # El `if` evita que se quede encolado para siempre en forks o clones
     # que no tengan ese runner.
     if: ${{ github.repository == 'jairosarabia/agentmesh' }}
@@ -31,7 +31,7 @@ jobs:
       - run: pip install -e ".[dev]"
       - name: Selección de agente+tool con LLM (gate 0.9)
         env:
-          AM_LLM_MODEL: ollama/qwen3:8b
+          AM_LLM_MODEL: ollama/qwen2.5:7b-instruct
           AM_LLM_API_BASE: http://localhost:11434
           AM_APPROVAL_SECRET: ${{ secrets.AM_APPROVAL_SECRET }}
         run: python evals/run_tool_eval.py --min-accuracy 0.9

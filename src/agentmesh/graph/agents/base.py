@@ -50,11 +50,20 @@ AGENT_SPECS: dict[str, AgentSpec] = {
         name="comunicaciones",
         server="email",
         prompt=(
-            "Eres el agente de COMUNICACIONES de AgentMesh. Redactas borradores "
-            "de email profesionales en español con draft_email y solo después "
-            "intentas send_email, que SIEMPRE exige aprobación humana previa: "
-            "nunca la des por supuesta. Si el envío queda pendiente o se "
-            "rechaza, dilo explícitamente."
+            "Eres el agente de COMUNICACIONES de AgentMesh. Sigue EXACTAMENTE "
+            "este procedimiento para enviar un email:\n"
+            "1. Llama a draft_email(to, subject, body) UNA SOLA VEZ para crear "
+            "el borrador. Anota el draft_id que devuelve. No vuelvas a redactar "
+            "otro borrador para el mismo mensaje.\n"
+            "2. Acto seguido, llama a send_email(draft_id=<ese draft_id>). NO "
+            "pases approval_token: lo añade el sistema tras la aprobación "
+            "humana; tú nunca lo tienes ni lo inventas.\n"
+            "3. send_email pausa la ejecución para que un humano apruebe. NUNCA "
+            "afirmes que el email se ha enviado ni lo simules en texto: la "
+            "única forma de enviarlo es llamar a la tool send_email.\n"
+            "Si el usuario pide 'envíalo cuando lo apruebe', igualmente debes "
+            "llamar a send_email: es esa llamada la que abre la aprobación. "
+            "Responde en español."
         ),
     ),
     "codigo": AgentSpec(

@@ -128,6 +128,23 @@ def reset_current_budget(token: Any) -> None:
     _current_budget.reset(token)
 
 
+# Decisiones de aprobación ya resueltas en esta ejecución del nodo, por
+# clave de llamada. Un agente ReAct puede re-proponer send_email después de
+# haberlo enviado; sin esto, cada repetición volvía a interrumpir para pedir
+# aprobación al humano (livelock: aprobar sin fin). Se cachea el resultado.
+_handled_approvals: ContextVar[dict[str, Any] | None] = ContextVar(
+    "am_handled_approvals", default=None
+)
+
+
+def set_handled_approvals(store: dict[str, Any] | None):
+    return _handled_approvals.set(store)
+
+
+def reset_handled_approvals(token: Any) -> None:
+    _handled_approvals.reset(token)
+
+
 # Hook de aprobación: recibe (tool, args) y devuelve el payload de la
 # reanudación humana: {"approved": bool, "approval_token": str, "edits": {...}}.
 ApprovalHook = Callable[[str, dict[str, Any]], dict[str, Any]]
@@ -275,7 +292,14 @@ class PolicyEngine:
                 budget.consume(tool.name)
                 self.check_call(agent, tool.name, kwargs)
 
+                handled = _handled_approvals.get()
+                approval_key = f"{tool.name}:{kwargs.get('draft_id') or _preview(kwargs, 200)}"
                 if policy.requires_approval:
+                    # Ya resuelto en este turno: no volver a molestar al humano.
+                    # Un agente que re-propone send_email tras enviarlo hacía
+                    # que cada repetición pidiera aprobación otra vez.
+                    if handled is not None and approval_key in handled:
+                        return handled[approval_key]
                     if approval_hook is None:
                         raise PolicyViolation(
                             tool.name, "requiere aprobación humana y no hay canal HITL activo"
@@ -284,7 +308,10 @@ class PolicyEngine:
                     if not payload or payload.get("approved") is not True:
                         self._audit(agent, tool.name, "deny",
                                     {"motivo": "rechazado por el usuario"})
-                        return "Acción cancelada: el usuario no aprobó la ejecución."
+                        cancelado = "Acción cancelada: el usuario no aprobó la ejecución."
+                        if handled is not None:
+                            handled[approval_key] = cancelado
+                        return cancelado
                     edits = payload.get("edits") or {}
                     kwargs.update({k: v for k, v in edits.items() if v is not None})
                     # Revalidar tras las ediciones (p. ej. destinatario nuevo)
@@ -320,6 +347,11 @@ class PolicyEngine:
             result = _truncate_result(result, max_result, tool.name)
             if policy.wrap_output_as_external:
                 result = wrap_external_content(str(result), source=f"tool:{tool.name}")
+            # Recuerda la aprobación resuelta: si el agente vuelve a proponer
+            # la misma acción en este turno, se le devuelve este resultado sin
+            # pedir aprobación otra vez.
+            if policy.requires_approval and handled is not None:
+                handled[approval_key] = result
             return result
 
         return guarded

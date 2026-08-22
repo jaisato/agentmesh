@@ -61,13 +61,14 @@ Piezas clave:
 - **Memoria**: corto plazo = checkpoints por `thread_id` (sqlite/aiosqlite por
   defecto, Postgres opcional); las sesiones se listan y reanudan incluso tras
   reiniciar el servidor.
-- **LLM**: LiteLLM → Ollama `qwen3:8b` local por defecto; conmutable a
+- **LLM**: LiteLLM → Ollama `qwen2.5:7b-instruct` local por defecto (tool-caller
+  fiable; `qwen3:8b` falla al encadenar tools por su modo *thinking*); conmutable a
   cualquier proveedor por configuración (sin tocar código).
 
 ## Requisitos
 
 - Docker + Docker Compose v2 (en Windows: WSL2; ver sección 2 del portfolio).
-- Para el LLM local: [Ollama](https://ollama.com) con `ollama pull qwen3:8b`
+- Para el LLM local: [Ollama](https://ollama.com) con `ollama pull qwen2.5:7b-instruct`
   (GPU de 8 GB suficiente, Q4). Alternativa sin GPU: proveedor API vía LiteLLM.
 - Desarrollo sin Docker: Python 3.12 y `pip install -e ".[dev]"`.
 
@@ -83,7 +84,7 @@ python -c "import secrets; print('AM_APPROVAL_SECRET=' + secrets.token_hex(32))"
 python -c "import secrets; print('AM_AUDIT_SECRET=' + secrets.token_hex(32))" >> .env
 
 # 2. LLM local (host): descarga el modelo por defecto
-ollama pull qwen3:8b
+ollama pull qwen2.5:7b-instruct
 
 # 3. Levanta todo (API 8030, UI 8501, 4 servidores MCP, MailHog, Postgres)
 make up                      # docker compose up -d --build
@@ -153,7 +154,7 @@ completa en [.env.example](.env.example). Las más relevantes:
 
 | Variable | Por defecto | Uso |
 |---|---|---|
-| `AM_LLM_MODEL` | `ollama/qwen3:8b` | Modelo LiteLLM (`groq/...`, `openrouter/...`) |
+| `AM_LLM_MODEL` | `ollama/qwen2.5:7b-instruct` | Modelo LiteLLM (`groq/...`, `openrouter/...`) |
 | `AM_LLM_API_BASE` | `http://host.docker.internal:11434` | Endpoint del proveedor |
 | `AM_APPROVAL_SECRET` | — (cámbialo) | Secreto HMAC compartido app ↔ mcp-email |
 | `AM_APPROVAL_TTL` | `900` | Caducidad del token de aprobación (s) |

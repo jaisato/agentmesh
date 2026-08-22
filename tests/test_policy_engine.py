@@ -291,6 +291,38 @@ async def test_la_auditoria_no_guarda_el_token_ni_pii_en_claro(policies_path, au
     assert "[EMAIL-REDACTADO]" in registrado
 
 
+async def test_no_se_pide_aprobacion_dos_veces_en_el_mismo_turno(engine):
+    """Un agente que re-propone send_email tras enviarlo generaba un livelock:
+    cada repetición volvía a interrumpir para pedir aprobación al humano.
+    """
+    from agentmesh.guardrails.policy_engine import (
+        reset_handled_approvals,
+        set_handled_approvals,
+    )
+
+    veces = {"aprobaciones": 0}
+
+    def hook(tool, args):
+        veces["aprobaciones"] += 1
+        return {"approved": True, "approval_token": "v2.1.abc"}
+
+    calls: list = []
+    [wrapped] = engine.wrap_tools(
+        "comunicaciones", [_fake_tool("send_email", calls)], approval_hook=hook
+    )
+    token = set_handled_approvals({})
+    try:
+        r1 = await wrapped.ainvoke({"draft_id": "d1", "to": "equipo@example.com"})
+        r2 = await wrapped.ainvoke({"draft_id": "d1", "to": "equipo@example.com"})
+    finally:
+        reset_handled_approvals(token)
+
+    assert veces["aprobaciones"] == 1, "se pidió aprobación más de una vez para el mismo envío"
+    assert r1 == r2
+    # La tool solo se ejecutó una vez; la repetición recibió el resultado cacheado.
+    assert len(calls) == 1
+
+
 async def test_una_tool_que_revienta_no_tumba_el_turno(policies_path, audit):
     """La ejecución estaba FUERA del try: la excepción mataba el nodo entero."""
     engine = PolicyEngine.from_yaml(policies_path, audit=audit)

@@ -49,7 +49,9 @@ from agentmesh.guardrails.policy_engine import (
     PolicyEngine,
     ToolCallBudget,
     reset_current_budget,
+    reset_handled_approvals,
     set_current_budget,
+    set_handled_approvals,
 )
 
 logger = logging.getLogger(__name__)
@@ -218,6 +220,10 @@ async def build_graph(
                 used=budget.get("tool_calls_used", 0),
             )
             token = set_current_budget(call_budget)
+            # Aprobaciones ya resueltas en esta ejecución del nodo: evita que
+            # un agente que re-propone send_email tras enviarlo vuelva a pedir
+            # aprobación al humano en bucle.
+            handled_token = set_handled_approvals({})
             try:
                 result = await agents[name].ainvoke({"messages": state.get("messages", [])})
             except GraphInterrupt:
@@ -238,6 +244,7 @@ async def build_graph(
                 }
             finally:
                 reset_current_budget(token)
+                reset_handled_approvals(handled_token)
 
             # Diferencia por id, no por posición: `create_agent` puede
             # inyectar mensajes o resumir el historial, y entonces el corte

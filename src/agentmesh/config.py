@@ -26,7 +26,10 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="AM_", env_file=".env", extra="ignore")
 
     # --- LLM (LiteLLM) ---
-    llm_model: str = "ollama/qwen3:8b"
+    # qwen2.5:7b-instruct es un tool-caller fiable para el bucle
+    # multi-paso del grafo; qwen3:8b, con su modo "thinking", falla
+    # a menudo al encadenar draft_email -> send_email.
+    llm_model: str = "ollama/qwen2.5:7b-instruct"
     llm_api_base: str = "http://host.docker.internal:11434"
     llm_api_key: str = ""
     llm_timeout: int = 120

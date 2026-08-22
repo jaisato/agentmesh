@@ -86,6 +86,35 @@ def test_send_con_token_valido_envia(server, monkeypatch):
     assert server.list_drafts(status="sent")["total"] == 1
 
 
+def test_draft_email_es_idempotente(server):
+    """El mismo mensaje devuelve el mismo draft_id: sin esto, un modelo que
+    redacta en bucle acumulaba un borrador por intento y no avanzaba a enviar.
+    """
+    a = server.draft_email("equipo@example.com", "Asunto", "Cuerpo")
+    b = server.draft_email("equipo@example.com", "Asunto", "Cuerpo")
+    assert a["draft_id"] == b["draft_id"]
+    assert server.list_drafts()["total"] == 1
+    # Un mensaje distinto sí es otro borrador.
+    c = server.draft_email("equipo@example.com", "Otro asunto", "Cuerpo")
+    assert c["draft_id"] != a["draft_id"]
+
+
+def test_el_modelo_puede_invocar_send_email(server):
+    """``approval_token`` NO debe ser obligatorio en el esquema.
+
+    Si lo es, el modelo no puede llamar a la tool —le falta un campo que solo
+    existe tras la aprobación humana— y acaba redactando borradores sin fin en
+    vez de pedir el envío. El token lo inyecta el wrapper del policy engine.
+    """
+    schema = next(
+        t.parameters for t in server.mcp._tool_manager.list_tools() if t.name == "send_email"
+    )
+    assert "draft_id" in schema["required"]
+    assert "approval_token" not in schema.get("required", []), (
+        "approval_token no puede ser obligatorio: lo inyecta el flujo de aprobación"
+    )
+
+
 def test_send_sin_ediciones_usa_el_borrador(server, monkeypatch):
     """Un ``send_email(draft_id)`` pelado valida: el borrador ya pasó la allowlist."""
     enviados = []
