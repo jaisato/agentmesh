@@ -87,13 +87,33 @@ async def test_precios_luz_pvpc(monkeypatch):
 
 
 @respx.mock
-async def test_precios_luz_formato_inesperado(monkeypatch):
+async def test_precios_luz_sin_serie_no_invita_a_reintentar(monkeypatch):
     server = _server(monkeypatch)
     respx.get(server.REE_PRICES).mock(
         return_value=httpx.Response(200, json={"included": []})
     )
     result = await server.get_electricity_prices("2026-08-01")
-    assert "PVPC" in result["error"]
+    assert "no tiene serie de precios" in result["error"]
+    # El agente debe saber que insistir no sirve: reintentarlo agotaba el
+    # presupuesto del turno y el flujo no llegaba al agente de comunicaciones.
+    assert result["reintentar"] is False
+    assert "NO repitas" in result["sugerencia"]
+
+
+async def test_precios_luz_de_manana_explica_que_aun_no_estan(monkeypatch):
+    """REE publica el PVPC del día siguiente sobre las 20:15 CET.
+
+    Pedir "mañana" devolvía un críptico "formato inesperado" y el agente se
+    quedaba reintentando en bucle. Ahora se corta antes de salir a la red.
+    """
+    from datetime import date, timedelta
+
+    server = _server(monkeypatch)
+    manana = (date.today() + timedelta(days=1)).isoformat()
+    result = await server.get_electricity_prices(manana)
+    assert "aún no están publicados" in result["error"]
+    assert result["reintentar"] is False
+    assert date.today().isoformat() in result["sugerencia"]
 
 
 async def test_precios_luz_fecha_invalida(monkeypatch):

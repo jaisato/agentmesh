@@ -323,6 +323,78 @@ async def test_no_se_pide_aprobacion_dos_veces_en_el_mismo_turno(engine):
     assert len(calls) == 1
 
 
+async def test_una_llamada_fallida_no_se_reintenta_ni_gasta_presupuesto(engine):
+    """Reintentar una llamada condenada agotaba las 12 llamadas del turno.
+
+    Es lo que impedía que el flujo llegase al agente de comunicaciones: el
+    agente de datos se quedaba reintentando los precios de una fecha sin
+    publicar y el email no se llegaba a redactar.
+    """
+    from agentmesh.guardrails.policy_engine import (
+        ToolCallBudget,
+        reset_current_budget,
+        reset_failed_calls,
+        set_current_budget,
+        set_failed_calls,
+    )
+
+    ejecuciones: list = []
+
+    async def siempre_falla(lat: float = 0.0, lon: float = 0.0) -> str:
+        ejecuciones.append(1)
+        raise RuntimeError("la API no responde")
+
+    tool = StructuredTool.from_function(
+        coroutine=siempre_falla, name="get_weather_forecast", description="previsión"
+    )
+    [wrapped] = engine.wrap_tools("datos", [tool])
+    presupuesto = ToolCallBudget(max_calls=12)
+    tok_b = set_current_budget(presupuesto)
+    tok_f = set_failed_calls({})
+    try:
+        for _ in range(6):
+            resultado = await wrapped.ainvoke({"lat": 39.4, "lon": -0.4})
+    finally:
+        reset_current_budget(tok_b)
+        reset_failed_calls(tok_f)
+
+    assert len(ejecuciones) == 1, "la tool condenada se re-ejecutó"
+    assert presupuesto.used == 1, f"se gastó presupuesto en los reintentos ({presupuesto.used})"
+    assert "NO repitas" in resultado
+
+
+async def test_un_error_devuelto_como_valor_tampoco_se_reintenta(engine):
+    """Las tools MCP devuelven {"error": ...} en vez de lanzar."""
+    from agentmesh.guardrails.policy_engine import (
+        ToolCallBudget,
+        reset_current_budget,
+        reset_failed_calls,
+        set_current_budget,
+        set_failed_calls,
+    )
+
+    ejecuciones: list = []
+
+    async def error_como_valor(date: str = "") -> str:
+        ejecuciones.append(1)
+        return '{"error": "los precios de esa fecha aún no están publicados"}'
+
+    tool = StructuredTool.from_function(
+        coroutine=error_como_valor, name="get_electricity_prices", description="precios"
+    )
+    [wrapped] = engine.wrap_tools("datos", [tool])
+    tok_b = set_current_budget(ToolCallBudget(max_calls=12))
+    tok_f = set_failed_calls({})
+    try:
+        for _ in range(4):
+            await wrapped.ainvoke({"date": "2099-01-01"})
+    finally:
+        reset_current_budget(tok_b)
+        reset_failed_calls(tok_f)
+
+    assert len(ejecuciones) == 1, "se repitió una llamada que ya había devuelto error"
+
+
 async def test_una_tool_que_revienta_no_tumba_el_turno(policies_path, audit):
     """La ejecución estaba FUERA del try: la excepción mataba el nodo entero."""
     engine = PolicyEngine.from_yaml(policies_path, audit=audit)

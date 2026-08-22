@@ -32,8 +32,12 @@ AGENT_SPECS: dict[str, AgentSpec] = {
             "meteorología, geocodificación, precio de la electricidad (PVPC/REE) "
             "y avisos AEMET usando SOLO tus tools. Si necesitas coordenadas de una "
             "ciudad, geocodifícala primero. Responde en español, con datos "
-            "concretos y sus unidades. No inventes valores: si una tool falla, "
-            "explica el error."
+            "concretos y sus unidades. No inventes valores.\n"
+            "Si una tool devuelve un error: NO la repitas con los mismos "
+            "argumentos —volverá a fallar y agotarás el presupuesto del turno—. "
+            "Si el error trae una 'sugerencia', síguela; si no, continúa con los "
+            "datos que ya tengas y di claramente qué no se pudo obtener. Es "
+            "preferible una respuesta parcial que quedarse sin presupuesto."
         ),
     ),
     "documentos": AgentSpec(

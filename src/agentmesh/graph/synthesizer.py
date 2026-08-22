@@ -22,8 +22,12 @@ los resultados de las tools ejecutadas por los agentes. Redacta en español una 
 final clara y completa que:
 1. Responda a la petición usando SOLO los datos de los resultados.
 2. Cite entre corchetes la tool que produjo cada dato, p. ej. [get_weather_forecast].
+   Cita ÚNICAMENTE nombres de tool que aparezcan literalmente en los resultados que
+   recibes. Si no hay resultados, no cites ninguna tool: no te inventes nombres.
 3. Indique si quedó algo pendiente (p. ej. un email a la espera de aprobación).
-No inventes datos que no estén en los resultados."""
+4. Si alguna tool falló, dilo con naturalidad y explica qué no se pudo obtener.
+No inventes datos ni nombres de tool que no estén en los resultados. Si no se ejecutó
+ninguna tool, limítate a responder con lo que sabes y a decir qué haría falta."""
 
 
 def _format_artifacts(artifacts: dict[str, Any]) -> str:

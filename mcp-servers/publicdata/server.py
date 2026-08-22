@@ -152,7 +152,26 @@ async def get_electricity_prices(date: str = "") -> dict[str, Any]:
     try:
         day = date_cls.fromisoformat(date) if date else date_cls.today()
     except ValueError:
-        return {"error": f"fecha inválida: '{date}' (usa YYYY-MM-DD)"}
+        return {"error": f"fecha inválida: '{date}' (usa YYYY-MM-DD)", "reintentar": False}
+
+    # REE publica el PVPC del día siguiente sobre las 20:15 CET. Pedir una
+    # fecha futura devolvía un críptico "formato inesperado" y el agente se
+    # quedaba reintentando hasta agotar el presupuesto del turno, sin llegar
+    # nunca a redactar el email. Se corta aquí, con una alternativa concreta.
+    hoy = date_cls.today()
+    if day > hoy:
+        return {
+            "error": (
+                f"Los precios de {day.isoformat()} aún no están publicados: REE publica "
+                "los del día siguiente a partir de las ~20:15 CET."
+            ),
+            "reintentar": False,
+            "sugerencia": (
+                f"NO repitas esta llamada. Usa get_electricity_prices('{hoy.isoformat()}') "
+                "para los precios de hoy como referencia y dilo explícitamente al usuario."
+            ),
+        }
+
     params = {
         "start_date": f"{day.isoformat()}T00:00",
         "end_date": f"{day.isoformat()}T23:59",
@@ -161,7 +180,7 @@ async def get_electricity_prices(date: str = "") -> dict[str, Any]:
     try:
         data = await _get_json(REE_PRICES, params)
     except httpx.HTTPError as exc:
-        return {"error": f"API de REE no disponible: {exc}"}
+        return {"error": f"API de REE no disponible: {exc}", "reintentar": False}
 
     try:
         pvpc = next(
@@ -171,7 +190,11 @@ async def get_electricity_prices(date: str = "") -> dict[str, Any]:
         )
         values = pvpc["attributes"]["values"]
     except (StopIteration, KeyError):
-        return {"error": "respuesta de REE sin serie PVPC (formato inesperado)"}
+        return {
+            "error": f"REE no tiene serie de precios para {day.isoformat()}",
+            "reintentar": False,
+            "sugerencia": "NO repitas esta llamada. Continúa sin ese dato y dilo al usuario.",
+        }
 
     prices = [
         {"hora": item.get("datetime", "")[11:16], "eur_mwh": item.get("value")}

@@ -145,6 +145,21 @@ def reset_handled_approvals(token: Any) -> None:
     _handled_approvals.reset(token)
 
 
+# Llamadas que ya fallaron en esta ejecución del nodo, por (tool, argumentos).
+# Reintentar una llamada condenada no la arregla y sí agota el presupuesto.
+_failed_calls: ContextVar[dict[str, Any] | None] = ContextVar(
+    "am_failed_calls", default=None
+)
+
+
+def set_failed_calls(store: dict[str, Any] | None):
+    return _failed_calls.set(store)
+
+
+def reset_failed_calls(token: Any) -> None:
+    _failed_calls.reset(token)
+
+
 # Hook de aprobación: recibe (tool, args) y devuelve el payload de la
 # reanudación humana: {"approved": bool, "approval_token": str, "edits": {...}}.
 ApprovalHook = Callable[[str, dict[str, Any]], dict[str, Any]]
@@ -281,6 +296,17 @@ class PolicyEngine:
         timeout = policy.timeout_s or self.config.defaults.tool_timeout_s
 
         async def guarded(**kwargs: Any) -> Any:
+            # Misma tool + mismos argumentos que ya fallaron en este turno:
+            # se devuelve el error cacheado SIN re-ejecutar y, sobre todo, sin
+            # gastar presupuesto. Un agente que reintenta una llamada condenada
+            # (p. ej. los precios de una fecha aún no publicada) agotaba las 12
+            # llamadas del turno y el flujo no llegaba nunca al agente
+            # siguiente: el email ni se redactaba.
+            fallidas = _failed_calls.get()
+            call_key = f"{tool.name}:{_preview(kwargs, 300)}"
+            if fallidas is not None and call_key in fallidas:
+                return fallidas[call_key]
+
             try:
                 budget = get_current_budget()
                 if budget is None:
@@ -330,20 +356,30 @@ class PolicyEngine:
                 result = await asyncio.wait_for(tool.ainvoke(kwargs), timeout=timeout)
             except TimeoutError:
                 self._audit(agent, tool.name, "error", {"motivo": f"timeout de {timeout}s"})
-                return (
-                    f"La tool '{tool.name}' no respondió en {timeout} s. "
-                    "Continúa sin ese dato o inténtalo de otra forma."
+                fallo = (
+                    f"La tool '{tool.name}' no respondió en {timeout} s. NO repitas esta "
+                    "llamada con los mismos argumentos: continúa sin ese dato."
                 )
+                if fallidas is not None:
+                    fallidas[call_key] = fallo
+                return fallo
             except Exception as exc:  # noqa: BLE001 — se devuelve como observación
                 self._audit(agent, tool.name, "error",
                             {"error": f"{type(exc).__name__}: {exc}"[:400]})
                 logger.warning("La tool %s falló: %s", tool.name, exc)
-                return (
-                    f"La tool '{tool.name}' falló ({type(exc).__name__}: {exc}). "
-                    "No des el dato por obtenido."
+                fallo = (
+                    f"La tool '{tool.name}' falló ({type(exc).__name__}: {exc}). NO repitas "
+                    "esta llamada con los mismos argumentos: continúa sin ese dato."
                 )
+                if fallidas is not None:
+                    fallidas[call_key] = fallo
+                return fallo
             self._audit(agent, tool.name, "allow",
                         {"args": _preview(kwargs), "result": _preview(result)})
+            # Una tool MCP puede devolver el fallo como valor (`{"error": ...}`)
+            # en vez de lanzar: cuenta igual para no reintentarla en bucle.
+            if fallidas is not None and _es_error(result):
+                fallidas[call_key] = result
             result = _truncate_result(result, max_result, tool.name)
             if policy.wrap_output_as_external:
                 result = wrap_external_content(str(result), source=f"tool:{tool.name}")
@@ -389,6 +425,20 @@ def _preview(value: Any, limit: int = 400) -> str:
         }
     text = redact(str(value)).text
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _es_error(result: Any) -> bool:
+    """¿La tool devolvió un fallo como VALOR en vez de lanzar excepción?
+
+    Las tools MCP responden ``{"error": ...}``; a través del adaptador llegan
+    serializadas, así que se mira tanto el dict como el texto.
+    """
+    if isinstance(result, dict):
+        return "error" in result
+    if isinstance(result, str):
+        cabeza = result.lstrip()[:400]
+        return '"error"' in cabeza or "'error'" in cabeza
+    return False
 
 
 def _truncate_result(result: Any, limit: int, tool: str) -> Any:
