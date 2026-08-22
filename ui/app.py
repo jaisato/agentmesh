@@ -86,6 +86,45 @@ def load_history(thread_id: str) -> None:
     state.pending_clarify = interrupt if interrupt.get("type") == "clarify" else None
 
 
+def resolver(post_result: dict) -> None:
+    """Aplica el resultado de /approve o /resume y re-sincroniza con el servidor.
+
+    La verdad de si el turno terminó o sigue pausado (un interrupt puede
+    encadenar otro) vive en el servidor: se recarga en vez de adivinarla.
+    """
+    if post_result.get("final"):
+        state.history.append({"role": "assistant", "content": post_result["final"]})
+    state.pending_approval = None
+    state.pending_clarify = None
+    if state.thread_id:
+        load_history(state.thread_id)
+
+
+def accion_hitl(descripcion: str, fn) -> bool:
+    """Ejecuta una acción HITL capturando errores en vez de romper la página.
+
+    Un 409 (ya hay una ejecución en curso) subía como traza httpx cruda.
+    """
+    try:
+        fn()
+        return True
+    except httpx.HTTPStatusError as exc:
+        detalle = exc
+        try:
+            detalle = exc.response.json().get("detail", exc)
+        except Exception:  # noqa: BLE001
+            pass
+        if exc.response.status_code == 409:
+            st.warning(f"{descripcion}: hay una ejecución en curso. Espera a que termine y "
+                       "refresca la sesión desde la barra lateral.")
+        else:
+            st.error(f"{descripcion}: {detalle}")
+        return False
+    except httpx.HTTPError as exc:
+        st.error(f"{descripcion}: no se pudo contactar con la API ({exc}).")
+        return False
+
+
 # ----------------------------------------------------------------------
 # Sidebar: sesiones y controles
 # ----------------------------------------------------------------------
@@ -171,20 +210,23 @@ if state.pending_approval:
                 edits["subject"] = subject
             if body and body != args.get("body"):
                 edits["body"] = body
-            result = api_post(
-                f"/sessions/{state.thread_id}/approve",
-                {"approved": True, "edits": edits or None},
-            )
-            if result.get("final"):
-                state.history.append({"role": "assistant", "content": result["final"]})
-            state.pending_approval = None
-            st.rerun()
+
+            def _aprobar():
+                resolver(api_post(
+                    f"/sessions/{state.thread_id}/approve",
+                    {"approved": True, "edits": edits or None},
+                ))
+
+            if accion_hitl("No se pudo aprobar", _aprobar):
+                st.rerun()
         if col_no.button("❌ Rechazar", width="stretch"):
-            result = api_post(f"/sessions/{state.thread_id}/approve", {"approved": False})
-            if result.get("final"):
-                state.history.append({"role": "assistant", "content": result["final"]})
-            state.pending_approval = None
-            st.rerun()
+            if accion_hitl(
+                "No se pudo rechazar",
+                lambda: resolver(api_post(
+                    f"/sessions/{state.thread_id}/approve", {"approved": False}
+                )),
+            ):
+                st.rerun()
 
 # --- Aclaración pendiente --------------------------------------------
 if state.pending_clarify:
@@ -193,15 +235,25 @@ if state.pending_clarify:
         st.write(state.pending_clarify.get("question", ""))
         answer = st.text_input("Tu respuesta", key="clarify-answer")
         if st.button("Responder", type="primary") and answer:
-            result = api_post(f"/sessions/{state.thread_id}/resume", {"answer": answer})
-            if result.get("final"):
-                state.history.append({"role": "assistant", "content": result["final"]})
-            state.pending_clarify = None
-            load_history(state.thread_id)
-            st.rerun()
+            if accion_hitl(
+                "No se pudo responder",
+                lambda: resolver(api_post(
+                    f"/sessions/{state.thread_id}/resume", {"answer": answer}
+                )),
+            ):
+                st.rerun()
 
 # --- Entrada de chat con streaming -----------------------------------
-prompt = st.chat_input("Escribe tu petición (p. ej. el guion de demo del README)…")
+# Con una aprobación/aclaración pendiente, escribir un mensaje nuevo lo
+# inyectaba como turno suelto (la causa de que 'approve' acabara en el chat).
+# Se desactiva la entrada y se guía al usuario hacia los botones.
+_hay_pendiente = bool(state.pending_approval or state.pending_clarify)
+prompt = st.chat_input(
+    "Responde a la aprobación/aclaración de arriba para continuar…"
+    if _hay_pendiente
+    else "Escribe tu petición (p. ej. el guion de demo del README)…",
+    disabled=_hay_pendiente,
+)
 if prompt:
     state.history.append({"role": "user", "content": prompt})
     with st.chat_message("user"):

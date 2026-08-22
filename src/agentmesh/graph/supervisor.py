@@ -156,7 +156,17 @@ async def route(
                 settings,
                 json_mode=True,
             )
-            return _parse_decision(raw)
+            decision = _parse_decision(raw)
+            # Clarify es el último recurso. Si el LLM pide aclaración pero las
+            # reglas deterministas SÍ reconocen un dominio en la petición, el
+            # match de palabras clave es una señal fuerte de que no es ambigua:
+            # nos quedamos con ese agente. (La demo compuesta caía aquí: el
+            # router LLM la marcaba ambigua y bloqueaba el flujo con un clarify.)
+            if decision.agent == "clarify":
+                por_reglas = route_by_rules(text, visited=visited)
+                if por_reglas.agent not in ("clarify", "synthesize"):
+                    return por_reglas
+            return decision
         except Exception as exc:  # noqa: BLE001 — cualquier fallo del LLM cae a reglas
             logger.warning("Router LLM falló (%s); usando fallback determinista", exc)
     return route_by_rules(text, visited=visited)
