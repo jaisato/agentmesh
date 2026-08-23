@@ -265,7 +265,10 @@ def send_email(
 
 def list_drafts(status: str = "") -> dict[str, Any]:
     """Lista borradores (opcionalmente filtrados por estado draft/sent)."""
-    query = "SELECT draft_id, to_addr, subject, status, created_at, sent_at FROM drafts"
+    # `body` incluido: el formulario de aprobación humana necesita mostrar
+    # lo que realmente se va a enviar, no solo el asunto.
+    query = ("SELECT draft_id, to_addr, subject, body, status, created_at, sent_at"
+             " FROM drafts")
     params: tuple[Any, ...] = ()
     if status:
         query += " WHERE status = ?"

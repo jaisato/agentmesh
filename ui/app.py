@@ -100,6 +100,30 @@ def resolver(post_result: dict) -> None:
         load_history(state.thread_id)
 
 
+def sincronizar_pendientes() -> bool:
+    """Re-lee del servidor si sigue habiendo algo pendiente. Devuelve si corre.
+
+    El estado de Streamlit sobrevive a los reruns, asi que una aprobacion ya
+    resuelta seguia pintandose para siempre: el usuario veia un formulario
+    zombi cuyo interrupt ya no existia, y cualquier accion sobre el fallaba.
+    La verdad vive en el checkpointer, no en la sesion del navegador.
+    """
+    if not state.thread_id:
+        return False
+    try:
+        data = api_get(f"/sessions/{state.thread_id}/history")
+    except httpx.HTTPError:
+        return False  # sin conexion, se deja lo que hubiera
+    interrupt = data.get("pending_interrupt") or {}
+    state.pending_approval = interrupt if interrupt.get("type") == "approval" else None
+    state.pending_clarify = interrupt if interrupt.get("type") == "clarify" else None
+    try:
+        sesiones = api_get("/sessions")
+    except httpx.HTTPError:
+        return False
+    return any(x["thread_id"] == state.thread_id and x["running"] for x in sesiones)
+
+
 def accion_hitl(descripcion: str, fn) -> bool:
     """Ejecuta una acción HITL capturando errores en vez de romper la página.
 
@@ -115,8 +139,15 @@ def accion_hitl(descripcion: str, fn) -> bool:
         except Exception:  # noqa: BLE001
             pass
         if exc.response.status_code == 409:
-            st.warning(f"{descripcion}: hay una ejecución en curso. Espera a que termine y "
-                       "refresca la sesión desde la barra lateral.")
+            # Re-sincronizar: puede que la acción ya se hubiera resuelto y lo
+            # único obsoleto fuese el formulario que el navegador seguía
+            # pintando. Sin esto el usuario quedaba atascado sin salida.
+            sincronizar_pendientes()
+            st.warning(
+                f"{descripcion}: el turno anterior sigue procesándose (con un modelo "
+                "local puede tardar minutos). La página se ha resincronizado con el "
+                "servidor; si el formulario sigue arriba, reintenta en unos segundos."
+            )
         else:
             st.error(f"{descripcion}: {detalle}")
         return False
@@ -190,6 +221,13 @@ if state.thread_id:
 for message in state.history:
     with st.chat_message(message["role"]):
         st.markdown(message["content"])
+
+# El servidor manda: si la aprobación ya se resolvió, el formulario debe
+# desaparecer solo, sin que el usuario tenga que refrescar nada a mano.
+_ejecutando = sincronizar_pendientes()
+if _ejecutando:
+    st.info("⏳ El turno se está procesando. Con el modelo local puede tardar; "
+            "esta página se actualiza al interactuar con ella.")
 
 # --- Aprobación pendiente: borrador editable -------------------------
 if state.pending_approval:

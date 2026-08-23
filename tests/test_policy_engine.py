@@ -440,3 +440,94 @@ async def test_approval_rechazada_no_ejecuta(engine):
     result = await wrapped.ainvoke({"draft_id": "d1", "to": "equipo@example.com"})
     assert "no aprobó" in result
     assert calls == []
+
+
+async def test_la_aprobacion_muestra_el_borrador_real(engine):
+    """El modelo llama a send_email(draft_id=...) sin repetir el mensaje.
+
+    El formulario de aprobación salía vacío y el humano aprobaba a ciegas:
+    hay que recuperar el borrador para MOSTRARLO.
+    """
+    from agentmesh.guardrails.policy_engine import (
+        ToolCallBudget,
+        reset_current_budget,
+        set_current_budget,
+    )
+
+    visto: dict = {}
+
+    def hook(tool, args):
+        visto.update(args)
+        return {"approved": False}
+
+    async def list_drafts() -> str:
+        return (
+            '{"drafts": [{"draft_id": "d-9", "to_addr": "equipo@example.com",'
+            ' "subject": "Informe semanal", "body": "Adjunto el resumen."}]}'
+        )
+
+    calls: list = []
+    tools = [
+        _fake_tool("send_email", calls),
+        StructuredTool.from_function(
+            coroutine=list_drafts, name="list_drafts", description="lista borradores"
+        ),
+    ]
+    envueltas = {t.name: t for t in engine.wrap_tools(
+        "comunicaciones", tools, approval_hook=hook
+    )}
+    tok = set_current_budget(ToolCallBudget(max_calls=10))
+    try:
+        await envueltas["send_email"].ainvoke({"draft_id": "d-9"})
+    finally:
+        reset_current_budget(tok)
+
+    assert visto.get("to") == "equipo@example.com", f"el humano no vio el destinatario: {visto}"
+    assert visto.get("subject") == "Informe semanal"
+    assert "Adjunto el resumen" in str(visto.get("body"))
+
+
+async def test_lo_aprobado_es_exactamente_lo_que_se_ejecuta(engine):
+    """El token se firma sobre el mensaje MOSTRADO al humano.
+
+    Si la tool se ejecutara solo con `draft_id`, el digest no cuadraría y
+    mcp-email rechazaria el envio: aprobabas y no salia nada.
+    """
+    from agentmesh.guardrails.policy_engine import (
+        ToolCallBudget,
+        reset_current_budget,
+        set_current_budget,
+    )
+
+    mostrado: dict = {}
+
+    def hook(tool, args):
+        mostrado.update(args)
+        return {"approved": True, "approval_token": "v2.1.abc"}
+
+    async def list_drafts() -> str:
+        return (
+            '{"drafts": [{"draft_id": "d-9", "to_addr": "equipo@example.com",'
+            ' "subject": "Informe", "body": "Cuerpo real."}]}'
+        )
+
+    calls: list = []
+    envueltas = {t.name: t for t in engine.wrap_tools(
+        "comunicaciones",
+        [_fake_tool("send_email", calls),
+         StructuredTool.from_function(coroutine=list_drafts, name="list_drafts",
+                                      description="lista")],
+        approval_hook=hook,
+    )}
+    tok = set_current_budget(ToolCallBudget(max_calls=10))
+    try:
+        await envueltas["send_email"].ainvoke({"draft_id": "d-9"})
+    finally:
+        reset_current_budget(tok)
+
+    ejecutado = calls[0]
+    for campo in ("to", "subject", "body"):
+        assert ejecutado[campo] == mostrado[campo], (
+            f"se ejecutó un {campo} distinto del aprobado: "
+            f"{ejecutado[campo]!r} != {mostrado[campo]!r}"
+        )

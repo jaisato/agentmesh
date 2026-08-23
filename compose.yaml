@@ -218,6 +218,13 @@ services:
     ports:
       - "1025:1025"   # SMTP (lo usa mcp-email en dev)
       - "8025:8025"   # UI web para ver los emails enviados
+    environment:
+      # Por defecto MailHog guarda en memoria: al reiniciar el contenedor
+      # el buzon se vaciaba y parecia que el envio no habia funcionado.
+      MH_STORAGE: maildir
+      MH_MAILDIR_PATH: /maildir
+    volumes:
+      - mailhog-data:/maildir
     restart: unless-stopped
 
   # LLM local en contenedor (opcional): docker compose --profile gpu up
@@ -240,6 +247,7 @@ services:
 
 volumes:
   api-data:
+  mailhog-data:
   docs-data:
   email-data:
   pg-data:

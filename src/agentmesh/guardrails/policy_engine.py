@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import json
 import logging
 from collections.abc import Awaitable, Callable, Iterator
 from contextvars import ContextVar
@@ -263,6 +264,9 @@ class PolicyEngine:
         """
         allowed = self.allowed_tools(agent)
         expected_server = (self.config.agents.get(agent) or AgentPolicy()).server
+        # Tools hermanas del mismo agente: permiten completar el payload de
+        # una aprobación con datos que el LLM no repitió (ver `_enriquecer`).
+        hermanas = {t.name: t for t in tools}
         wrapped: list[Any] = []
         for tool in tools:
             if tool.name not in allowed:
@@ -273,13 +277,52 @@ class PolicyEngine:
                             {"motivo": "tool anunciada por un servidor inesperado",
                              "esperado": expected_server, "recibido": origin})
                 continue
-            wrapped.append(self._wrap_tool(agent, tool, approval_hook))
+            wrapped.append(self._wrap_tool(agent, tool, approval_hook, hermanas))
         return wrapped
 
-    def _wrap_tool(self, agent: str, tool: Any, approval_hook: ApprovalHook | None) -> Any:
+    async def _enriquecer(
+        self, tool_name: str, kwargs: dict[str, Any], hermanas: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Completa lo que el humano debe VER antes de autorizar.
+
+        El modelo suele llamar a ``send_email(draft_id=...)`` sin repetir
+        destinatario, asunto y cuerpo: el formulario de aprobación salía
+        vacío y se aprobaba a ciegas. Aquí se recupera el borrador real
+        desde la tool hermana ``list_drafts`` (mismo servidor, misma
+        allowlist) solo para MOSTRARLO; no altera lo que se ejecuta.
+        """
+        if tool_name != "send_email" or not kwargs.get("draft_id"):
+            return kwargs
+        if all(kwargs.get(c) for c in ("to", "subject", "body")):
+            return kwargs
+        listar = hermanas.get("list_drafts")
+        if listar is None:
+            return kwargs
+        try:
+            crudo = await asyncio.wait_for(listar.ainvoke({}), timeout=10)
+            datos = json.loads(crudo) if isinstance(crudo, str) else crudo
+            if isinstance(datos, list):  # el adaptador MCP puede envolverlo
+                datos = json.loads(datos[0]["text"]) if datos else {}
+            borrador = next(
+                d for d in datos.get("drafts", []) if d.get("draft_id") == kwargs["draft_id"]
+            )
+        except Exception as exc:  # noqa: BLE001 — enriquecer es best-effort
+            logger.info("No se pudo recuperar el borrador %s: %s", kwargs["draft_id"], exc)
+            return kwargs
+        vista = dict(kwargs)
+        vista.setdefault("to", borrador.get("to_addr"))
+        vista["to"] = kwargs.get("to") or borrador.get("to_addr")
+        vista["subject"] = kwargs.get("subject") or borrador.get("subject")
+        vista["body"] = kwargs.get("body") or borrador.get("body")
+        return vista
+
+    def _wrap_tool(
+        self, agent: str, tool: Any, approval_hook: ApprovalHook | None,
+        hermanas: dict[str, Any] | None = None,
+    ) -> Any:
         from langchain_core.tools import StructuredTool  # lazy
 
-        invoke = self._make_guarded(agent, tool, approval_hook)
+        invoke = self._make_guarded(agent, tool, approval_hook, hermanas or {})
         return StructuredTool(
             name=tool.name,
             description=tool.description,
@@ -288,7 +331,8 @@ class PolicyEngine:
         )
 
     def _make_guarded(
-        self, agent: str, tool: Any, approval_hook: ApprovalHook | None
+        self, agent: str, tool: Any, approval_hook: ApprovalHook | None,
+        hermanas: dict[str, Any] | None = None,
     ) -> Callable[..., Awaitable[Any]]:
         policy = self.tool_policy(tool.name)
 
@@ -330,7 +374,8 @@ class PolicyEngine:
                         raise PolicyViolation(
                             tool.name, "requiere aprobación humana y no hay canal HITL activo"
                         )
-                    payload = approval_hook(tool.name, dict(kwargs))
+                    vista = await self._enriquecer(tool.name, dict(kwargs), hermanas or {})
+                    payload = approval_hook(tool.name, vista)
                     if not payload or payload.get("approved") is not True:
                         self._audit(agent, tool.name, "deny",
                                     {"motivo": "rechazado por el usuario"})
@@ -338,6 +383,11 @@ class PolicyEngine:
                         if handled is not None:
                             handled[approval_key] = cancelado
                         return cancelado
+                    # Lo que el humano VIO es lo que se ejecuta y lo que la app
+                    # firmó en el token: si se ejecutara solo con `draft_id`, el
+                    # digest del token (calculado sobre el mensaje mostrado) no
+                    # cuadraría y mcp-email rechazaría el envío.
+                    kwargs = dict(vista)
                     edits = payload.get("edits") or {}
                     kwargs.update({k: v for k, v in edits.items() if v is not None})
                     # Revalidar tras las ediciones (p. ej. destinatario nuevo)

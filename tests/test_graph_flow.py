@@ -363,3 +363,23 @@ async def test_peticion_ambigua_pide_aclaracion_y_reanuda(engine):
     final = await graph.ainvoke(Command(resume={"approved": False}), config)
     assert sent == []
     assert final["messages"][-1].type == "ai"
+
+
+def test_el_mensaje_de_aprobacion_dice_que_va_a_pasar():
+    """«La tool send_email requiere aprobación» no dice qué se va a hacer.
+
+    El humano tiene que poder decidir sin adivinar a qué email se refiere.
+    """
+    from agentmesh.graph.hitl import _describir
+
+    texto = _describir("send_email", {
+        "draft_id": "abc123", "to": "equipo@example.com", "subject": "Franja barata",
+    })
+    assert "equipo@example.com" in texto
+    assert "Franja barata" in texto
+    assert "abc123" in texto
+    assert "Aprobar" in texto
+
+    # Sin datos del mensaje sigue siendo comprensible.
+    generico = _describir("send_email", {"draft_id": "d1"})
+    assert "borrador" in generico.lower()

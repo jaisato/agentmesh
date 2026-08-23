@@ -30,13 +30,39 @@ def approval_hook(tool: str, args: dict[str, Any]) -> dict[str, Any]:
             "type": "approval",
             "tool": tool,
             "args": args,
-            "mensaje": (
-                f"La tool '{tool}' requiere aprobación humana. "
-                "Revisa (y edita si quieres) antes de aprobar."
-            ),
+            "mensaje": _describir(tool, args),
         }
     )
     return payload if isinstance(payload, dict) else {"approved": False}
+
+
+def _describir(tool: str, args: dict[str, Any]) -> str:
+    """Describe en concreto la acción que se va a autorizar.
+
+    Un "la tool X requiere aprobación humana" no dice qué se va a hacer:
+    el humano tiene que poder decidir sin adivinar ni recordar en qué
+    punto de la conversación está.
+    """
+    if tool == "send_email":
+        destino = args.get("to")
+        asunto = args.get("subject")
+        detalle = (
+            f"Se enviará un email a {destino}" if destino
+            else "Se enviará el email al destinatario del borrador"
+        )
+        if asunto:
+            detalle += f' con el asunto «{asunto}»'
+        borrador = args.get("draft_id")
+        if borrador:
+            detalle += f" (borrador {borrador})"
+        return (
+            f"{detalle}. Nada sale hasta que pulses Aprobar; puedes editar "
+            "destinatario, asunto y cuerpo antes de hacerlo."
+        )
+    return (
+        f"Se va a ejecutar '{tool}', que requiere tu autorización. "
+        "Revisa los datos y edítalos si hace falta antes de aprobar."
+    )
 
 
 def ask_user(question: str) -> str:
