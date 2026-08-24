@@ -88,3 +88,19 @@ def test_chat_model_propaga_timeout_y_temperatura(monkeypatch):
     assert capturado["request_timeout"] == 77
     assert capturado["temperature"] == 0.7
     assert capturado["model"] == "ollama/qwen3:8b"
+
+
+async def test_keep_alive_se_envia_a_ollama(monkeypatch):
+    capturado: dict = {}
+    _litellm_falso(monkeypatch, capturado=capturado)
+    await acomplete(MENSAJES, Settings(llm_model="ollama/qwen2.5:7b-instruct",
+                                       llm_keep_alive="30m"))
+    assert capturado["keep_alive"] == "30m"
+
+
+async def test_keep_alive_no_se_envia_a_proveedores_api(monkeypatch):
+    """`keep_alive` es propio de Ollama: mandarlo a otro proveedor es ruido."""
+    capturado: dict = {}
+    _litellm_falso(monkeypatch, capturado=capturado)
+    await acomplete(MENSAJES, Settings(llm_model="groq/llama-3.3-70b"))
+    assert "keep_alive" not in capturado

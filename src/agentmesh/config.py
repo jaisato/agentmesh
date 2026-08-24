@@ -34,6 +34,21 @@ class Settings(BaseSettings):
     llm_api_key: str = ""
     llm_timeout: int = 120
     llm_temperature: float = 0.1
+    #: Cuánto mantiene Ollama el modelo en VRAM tras una llamada. Por
+    #: defecto son 5 min: pasado ese rato, la siguiente petición paga otra
+    #: vez la carga completa del modelo (~6 s con un 7B Q4).
+    llm_keep_alive: str = "30m"
+    #: Router del supervisor. Con LLM es más flexible; con reglas es
+    #: instantáneo y determinista (30/30 en el eval de selección) y ahorra
+    #: una llamada al modelo por cada visita del supervisor.
+    use_llm_router: bool = True
+    #: Tope de la respuesta final. Sin él el sintetizador se va a listados
+    #: kilométricos que multiplican el tiempo de generación.
+    synth_max_tokens: int = 700
+    #: Tope por respuesta de un agente. Su prosa NO es la respuesta final
+    #: (la redacta el sintetizador), así que generar informes largos es
+    #: tiempo tirado: era el 74 % de la latencia del turno.
+    agent_max_tokens: int = 350
 
     # --- Aprobaciones HITL ---
     approval_secret: str = PLACEHOLDER_SECRET

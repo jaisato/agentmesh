@@ -36,6 +36,10 @@ async def acomplete(
         "timeout": settings.llm_timeout,
         **kwargs,
     }
+    # Mantener el modelo en memoria entre llamadas: sin esto Ollama lo
+    # descarga a los 5 min y la siguiente petición paga la carga entera.
+    if settings.llm_model.startswith("ollama/") and settings.llm_keep_alive:
+        params.setdefault("keep_alive", settings.llm_keep_alive)
     if settings.llm_api_base:
         params["api_base"] = settings.llm_api_base
     if settings.llm_api_key:
@@ -57,10 +61,16 @@ def chat_model(settings: Settings) -> Any:
     """
     from langchain_litellm import ChatLiteLLM  # lazy
 
+    extra: dict[str, Any] = {}
+    if settings.llm_model.startswith("ollama/") and settings.llm_keep_alive:
+        extra["keep_alive"] = settings.llm_keep_alive
+    if settings.agent_max_tokens:
+        extra["max_tokens"] = settings.agent_max_tokens
     return ChatLiteLLM(
         model=settings.llm_model,
         api_base=settings.llm_api_base or None,
         api_key=settings.llm_api_key or None,
         temperature=settings.llm_temperature,
         request_timeout=settings.llm_timeout,
+        **extra,
     )

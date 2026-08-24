@@ -116,3 +116,31 @@ def test_documentos_tambien_van_antes_que_el_email():
     assert supervisor.route_by_rules(
         "Resume el informe.md y mándalo por email al equipo"
     ).agent == "documentos"
+
+
+async def test_el_llm_no_puede_inventarse_un_dominio_ajeno(monkeypatch):
+    """El LLM propone, las reglas vetan.
+
+    Un modelo pequeño enrutó "¿qué tiempo hará mañana?" a comunicaciones y
+    el turno acabó pidiendo aprobación para un email que nadie pidió.
+    """
+    async def elige_email(*args, **kwargs):
+        return '{"agent": "comunicaciones", "reason": "voy a mandar un email"}'
+
+    monkeypatch.setattr(supervisor, "acomplete", elige_email)
+    decision = await supervisor.route(
+        "¿Qué tiempo hará mañana en Valencia?", Settings(), use_llm=True
+    )
+    assert decision.agent == "datos", "el router inventó un dominio ajeno a la petición"
+
+
+async def test_el_llm_manda_cuando_el_dominio_si_encaja(monkeypatch):
+    """El veto solo actúa si el dominio NO aparece en la petición."""
+    async def elige_email(*args, **kwargs):
+        return '{"agent": "comunicaciones", "reason": "hay que redactar el correo"}'
+
+    monkeypatch.setattr(supervisor, "acomplete", elige_email)
+    decision = await supervisor.route(
+        "Redacta un email a equipo@example.com", Settings(), use_llm=True
+    )
+    assert decision.agent == "comunicaciones"

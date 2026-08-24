@@ -61,6 +61,10 @@ class Limits(BaseModel):
     # que reconsulta lo mismo se comía las 12 llamadas globales y el turno
     # moría sin llegar al agente siguiente (p. ej. sin redactar el email).
     max_tool_calls_per_agent: int = 5
+    #: Pasos máximos del bucle ReAct de un agente (red de seguridad, no
+    #: mecanismo de control: quien acota el trabajo útil es
+    #: `max_tool_calls_per_agent`). Ponerlo demasiado bajo es peor que no
+    max_agent_steps: int = 12
 
 
 class AgentPolicy(BaseModel):
@@ -356,6 +360,18 @@ class PolicyEngine:
             cache = None if policy.requires_approval else _call_cache.get()
             call_key = f"{tool.name}:{_preview(kwargs, 300)}"
             if cache is not None and call_key in cache:
+                # Devolver el dato cacheado sin más dejaba al modelo pedirlo
+                # una y otra vez (14 veces en una medición): no gastaba
+                # presupuesto, pero CADA repetición es una llamada al LLM y
+                # se comía el 74 % de la latencia del turno. A partir de la
+                # segunda insistencia se corta en seco.
+                repeticiones = cache.get(f"__hits__{call_key}", 0) + 1
+                cache[f"__hits__{call_key}"] = repeticiones
+                if repeticiones > 2:
+                    return (
+                        f"YA tienes el resultado de '{tool.name}' con esos argumentos. "
+                        "DEJA de llamarla y responde AHORA con los datos que ya tienes."
+                    )
                 return cache[call_key]
 
             # Aprobación ya resuelta en este turno: se devuelve el resultado

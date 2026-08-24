@@ -360,7 +360,9 @@ async def test_una_llamada_fallida_no_se_reintenta_ni_gasta_presupuesto(engine):
 
     assert len(ejecuciones) == 1, "la tool condenada se re-ejecutó"
     assert presupuesto.used == 1, f"se gastó presupuesto en los reintentos ({presupuesto.used})"
-    assert "NO repitas" in resultado
+    # Tras insistir, se le corta en seco: cada repetición es una llamada al
+    # LLM y era el grueso de la latencia del turno.
+    assert "DEJA de llamarla" in resultado
 
 
 async def test_un_error_devuelto_como_valor_tampoco_se_reintenta(engine):
@@ -607,17 +609,21 @@ async def test_una_llamada_identica_no_se_repite_ni_gasta_presupuesto(engine):
     tb = set_current_budget(presupuesto)
     tc = set_call_cache({})
     try:
-        for _ in range(5):
-            r = await wrapped.ainvoke({"lat": 39.5, "lon": -0.375})
+        primera = await wrapped.ainvoke({"lat": 39.5, "lon": -0.375})
+        repetida = await wrapped.ainvoke({"lat": 39.5, "lon": -0.375})
+        for _ in range(3):
+            insistiendo = await wrapped.ainvoke({"lat": 39.5, "lon": -0.375})
         # Argumentos distintos SÍ son una llamada nueva.
-        await wrapped.ainvoke({"lat": 40.4, "lon": -3.7})
+        otra = await wrapped.ainvoke({"lat": 40.4, "lon": -3.7})
     finally:
         reset_current_budget(tb)
         reset_call_cache(tc)
 
     assert len(ejecuciones) == 2, f"se repitieron llamadas idénticas: {len(ejecuciones)}"
     assert presupuesto.used == 2, f"las repeticiones gastaron presupuesto ({presupuesto.used})"
-    assert "32.4" in r
+    assert "32.4" in primera and "32.4" in repetida  # la 1ª repetición aún da el dato
+    assert "DEJA de llamarla" in insistiendo          # insistir se corta en seco
+    assert "32.4" in otra                             # otros argumentos, llamada real
 
 
 def test_la_cuota_por_agente_deja_presupuesto_a_los_siguientes(engine):

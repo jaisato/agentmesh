@@ -84,6 +84,17 @@ AGENT_SPECS: dict[str, AgentSpec] = {
 }
 
 
+#: Se antepone al prompt de cada agente. Su texto no llega al usuario: el
+#: sintetizador redacta la respuesta final a partir de los resultados de las
+#: tools. Escribir informes largos aquí era el 74 % de la latencia del turno.
+BREVEDAD = (
+    "IMPORTANTE: tu texto NO es la respuesta final al usuario; otro componente "
+    "la redacta a partir de los resultados de tus tools. Usa las tools que "
+    "necesites y responde en 2-3 frases como mucho, sin repetir los datos "
+    "completos ni formatearlos: ya están registrados. Ve al grano.\n\n"
+)
+
+
 def build_agent(
     name: str,
     llm: Any,
@@ -104,6 +115,6 @@ def build_agent(
     return create_agent(
         llm,
         guarded_tools,
-        system_prompt=spec.prompt,
+        system_prompt=BREVEDAD + spec.prompt,
         name=spec.name,
     )

@@ -22,6 +22,9 @@ logger = logging.getLogger(__name__)
 
 AgentName = Literal["datos", "documentos", "comunicaciones", "codigo", "clarify", "synthesize"]
 
+#: Agentes que ejecutan trabajo real (frente a "clarify"/"synthesize").
+AGENTES_REALES = frozenset({"datos", "documentos", "comunicaciones", "codigo"})
+
 
 class RouterDecision(BaseModel):
     """Decisión estructurada del supervisor."""
@@ -177,15 +180,27 @@ async def route(
                 json_mode=True,
             )
             decision = _parse_decision(raw)
+            por_reglas = route_by_rules(text, visited=visited)
             # Clarify es el último recurso. Si el LLM pide aclaración pero las
             # reglas deterministas SÍ reconocen un dominio en la petición, el
             # match de palabras clave es una señal fuerte de que no es ambigua:
             # nos quedamos con ese agente. (La demo compuesta caía aquí: el
             # router LLM la marcaba ambigua y bloqueaba el flujo con un clarify.)
-            if decision.agent == "clarify":
-                por_reglas = route_by_rules(text, visited=visited)
-                if por_reglas.agent not in ("clarify", "synthesize"):
-                    return por_reglas
+            if decision.agent == "clarify" and por_reglas.agent not in ("clarify", "synthesize"):
+                return por_reglas
+            # Filtro de cordura: el LLM propone, las reglas vetan. Si elige un
+            # agente cuyo dominio NO aparece por ninguna parte en la petición,
+            # se descarta. Un modelo pequeño llegó a enrutar a
+            # "comunicaciones" un simple "¿qué tiempo hará mañana?" y el turno
+            # acabó pidiendo aprobación para un email que nadie había pedido.
+            dominios = [a for a, patron in KEYWORD_RULES if patron.search(text)]
+            if decision.agent in AGENTES_REALES and dominios and decision.agent not in dominios:
+                logger.info(
+                    "Router LLM eligió '%s' pero la petición no menciona ese dominio (%s);"
+                    " se usa la regla determinista",
+                    decision.agent, dominios,
+                )
+                return por_reglas
             return decision
         except Exception as exc:  # noqa: BLE001 — cualquier fallo del LLM cae a reglas
             logger.warning("Router LLM falló (%s); usando fallback determinista", exc)

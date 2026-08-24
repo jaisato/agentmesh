@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-from langgraph.errors import GraphInterrupt
+from langgraph.errors import GraphInterrupt, GraphRecursionError
 from langgraph.graph import END, START, StateGraph
 
 from agentmesh.config import Settings, get_settings
@@ -276,10 +276,28 @@ async def build_graph(
             # comunicaciones se ejecutaba sin llegar a redactar nada.
             entrada = [HumanMessage(content=_briefing(state, name))]
             try:
-                result = await agents[name].ainvoke({"messages": entrada})
+                # Se STREAMEA el estado en vez de esperar el resultado final:
+                # si el agente se pasa de vueltas (modelo pequeño que no
+                # cierra), `ainvoke` lanzaba y se perdía TODO lo ya reunido
+                # —las tools habían corrido y sus datos se tiraban—. Así se
+                # conserva el último estado válido y el turno continúa.
+                result = {"messages": list(entrada)}
+                async for estado in agents[name].astream(
+                    {"messages": entrada},
+                    {"recursion_limit": limits.max_agent_steps},
+                    stream_mode="values",
+                ):
+                    result = estado
             except GraphInterrupt:
                 # El interrupt del HITL debe propagarse: no es un fallo.
                 raise
+            except GraphRecursionError:
+                # No es fatal: `result` conserva el último estado emitido, con
+                # las tools que sí llegaron a ejecutarse.
+                logger.warning(
+                    "El agente %s agotó sus %d pasos; sigo con lo que obtuvo",
+                    name, limits.max_agent_steps,
+                )
             except Exception as exc:  # noqa: BLE001 — un agente caído no tumba el turno
                 logger.exception("El agente %s falló", name)
                 if audit is not None:
@@ -419,6 +437,7 @@ async def build_default_graph(
         policy=policy,
         audit=audit,
         checkpointer=checkpointer,
+        use_llm_router=settings.use_llm_router,
     )
     inventario = {
         agent: [t.name for t in policy.wrap_tools(agent, tools)]

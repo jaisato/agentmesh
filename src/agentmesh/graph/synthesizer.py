@@ -21,6 +21,8 @@ SYNTH_SYSTEM_PROMPT = """Eres el sintetizador de AgentMesh. Recibes la petición
 los resultados de las tools ejecutadas por los agentes.
 
 RESPONDE SIEMPRE EN ESPAÑOL, aunque los datos de las tools vengan en inglés.
+SÉ BREVE: ve al grano y da solo lo que responde a la petición. No vuelques listados
+enteros de datos (p. ej. las 24 horas de precios): destaca lo relevante.
 
 Redacta una respuesta final clara y completa que:
 1. Responda a la petición usando SOLO los datos de los resultados.
@@ -83,6 +85,7 @@ async def synthesize(
                     },
                 ],
                 settings,
+                max_tokens=settings.synth_max_tokens,
             )
         except Exception as exc:  # noqa: BLE001 — degradación controlada
             logger.warning("Sintetizador LLM falló (%s); usando resumen determinista", exc)
