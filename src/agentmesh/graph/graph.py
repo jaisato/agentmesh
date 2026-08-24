@@ -48,11 +48,11 @@ from agentmesh.guardrails.input_filter import analyze
 from agentmesh.guardrails.policy_engine import (
     PolicyEngine,
     ToolCallBudget,
+    reset_call_cache,
     reset_current_budget,
-    reset_failed_calls,
     reset_handled_approvals,
+    set_call_cache,
     set_current_budget,
-    set_failed_calls,
     set_handled_approvals,
 )
 
@@ -86,6 +86,29 @@ def _question_for_router(state: AgentMeshState) -> str:
     if len(del_turno) == 1:
         return del_turno[0]
     return f"{del_turno[0]}\n\nAclaración del usuario: {' / '.join(del_turno[1:])}"
+
+
+def _briefing(state: AgentMeshState, agente: str) -> str:
+    """Encargo autocontenido para un agente: qué se pide y qué ya se sabe."""
+    peticion = _question_for_router(state)
+    artifacts = state.get("artifacts") or {}
+    if not artifacts:
+        return peticion
+    lineas: list[str] = []
+    for otro, items in artifacts.items():
+        if otro == agente:
+            continue
+        for item in items if isinstance(items, list) else [items]:
+            tool = item.get("tool", "?") if isinstance(item, dict) else "?"
+            contenido = str(item.get("content", "") if isinstance(item, dict) else item)
+            lineas.append(f"- [{tool}] {contenido[:600]}")
+    if not lineas:
+        return peticion
+    datos = "\n".join(lineas[:12])
+    return (
+        f"{peticion}\n\n"
+        f"Datos YA obtenidos por otros agentes (úsalos, no los vuelvas a pedir):\n{datos}"
+    )
 
 
 async def build_graph(
@@ -187,6 +210,13 @@ async def build_graph(
         # seguimos sin saber qué hacer. Mejor responder con lo que hay.
         if agent == "clarify" and "clarify" in visited:
             agent = "synthesize"
+        # Un agente ya ejecutado en este turno no se repite: si el router LLM
+        # insiste en el mismo, se pasa al siguiente pendiente (o se sintetiza).
+        # El bucle supervisor→mismo agente consumía las 6 iteraciones del
+        # turno sin avanzar y acababa en «presupuesto agotado».
+        if agent in AGENT_NAMES and agent in visited:
+            alternativa = router.route_by_rules(_question_for_router(state), visited=visited)
+            agent = alternativa.agent if alternativa.agent != "clarify" else "synthesize"
         budget = {**budget, "iterations_used": budget.get("iterations_used", 0) + 1}
         return {"route": agent, "plan": decision.reason, "budget": budget}
 
@@ -217,21 +247,36 @@ async def build_graph(
     def make_agent_node(name: str):
         async def agent_node(state: AgentMeshState) -> dict[str, Any]:
             budget: Budget = state.get("budget") or _fresh_budget()
+            usadas = budget.get("tool_calls_used", 0)
+            # Cuota por agente además del tope global: si uno solo puede
+            # gastar `max_tool_calls_per_agent`, siempre queda presupuesto
+            # para los que vengan detrás. Sin esto, el agente de datos se
+            # comía las 12 llamadas del turno reconsultando lo mismo y el
+            # email no llegaba a redactarse.
             call_budget = ToolCallBudget(
-                max_calls=budget.get("max_tool_calls", limits.max_tool_calls),
-                used=budget.get("tool_calls_used", 0),
+                max_calls=min(
+                    budget.get("max_tool_calls", limits.max_tool_calls),
+                    usadas + limits.max_tool_calls_per_agent,
+                ),
+                used=usadas,
             )
             token = set_current_budget(call_budget)
             # Aprobaciones ya resueltas en esta ejecución del nodo: evita que
             # un agente que re-propone send_email tras enviarlo vuelva a pedir
             # aprobación al humano en bucle.
             handled_token = set_handled_approvals({})
-            # Llamadas fallidas del turno: evita que el agente queme el
+            # Memoria de llamadas del turno: evita que el agente queme el
             # presupuesto reintentando una tool condenada y no llegue nunca
             # al siguiente agente (p. ej. quedarse en datos y no redactar).
-            failed_token = set_failed_calls({})
+            failed_token = set_call_cache({})
+            # Entrada AUTOCONTENIDA: la petición del turno más un resumen de
+            # lo ya obtenido. Pasarle el historial crudo metía las tool calls
+            # de OTROS agentes (tools que este ni siquiera tiene), y el modelo
+            # se limitaba a resumirlas en vez de hacer su parte: el agente de
+            # comunicaciones se ejecutaba sin llegar a redactar nada.
+            entrada = [HumanMessage(content=_briefing(state, name))]
             try:
-                result = await agents[name].ainvoke({"messages": state.get("messages", [])})
+                result = await agents[name].ainvoke({"messages": entrada})
             except GraphInterrupt:
                 # El interrupt del HITL debe propagarse: no es un fallo.
                 raise
@@ -251,14 +296,14 @@ async def build_graph(
             finally:
                 reset_current_budget(token)
                 reset_handled_approvals(handled_token)
-                reset_failed_calls(failed_token)
+                reset_call_cache(failed_token)
 
             # Diferencia por id, no por posición: `create_agent` puede
             # inyectar mensajes o resumir el historial, y entonces el corte
             # por índice perdía o duplicaba mensajes.
             previos = {
                 id(m) if getattr(m, "id", None) is None else m.id
-                for m in state.get("messages", [])
+                for m in entrada
             }
             new_messages = [
                 m for m in result["messages"]

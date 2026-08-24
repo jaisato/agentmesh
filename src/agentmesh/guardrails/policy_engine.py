@@ -57,6 +57,10 @@ class Limits(BaseModel):
     max_result_chars: int = 20000
     # Sin timeout, una tool colgada bloqueaba el turno indefinidamente.
     tool_timeout_s: float = 240.0
+    # Cuota de llamadas de UN agente dentro del turno. Sin ella, un agente
+    # que reconsulta lo mismo se comía las 12 llamadas globales y el turno
+    # moría sin llegar al agente siguiente (p. ej. sin redactar el email).
+    max_tool_calls_per_agent: int = 5
 
 
 class AgentPolicy(BaseModel):
@@ -107,7 +111,9 @@ class ToolCallBudget:
         """
         if self.used >= self.max_calls:
             raise PolicyViolation(
-                tool, f"presupuesto agotado: max_tool_calls={self.max_calls}"
+                tool,
+                "has agotado tus llamadas a tools en este paso. NO intentes más "
+                "llamadas: responde YA con la información que tengas.",
             )
         self.used += 1
 
@@ -146,19 +152,22 @@ def reset_handled_approvals(token: Any) -> None:
     _handled_approvals.reset(token)
 
 
-# Llamadas que ya fallaron en esta ejecución del nodo, por (tool, argumentos).
-# Reintentar una llamada condenada no la arregla y sí agota el presupuesto.
-_failed_calls: ContextVar[dict[str, Any] | None] = ContextVar(
-    "am_failed_calls", default=None
+# Resultados de las llamadas ya hechas en esta ejecución del nodo, por
+# (tool, argumentos). Repetir una llamada IDÉNTICA en el mismo turno no
+# aporta nada —ni cuando falla ni cuando tiene éxito— y sí agota el
+# presupuesto: un modelo pequeño que reconsulta el tiempo cuatro veces
+# gastaba las 12 llamadas y el turno moría sin llegar al agente siguiente.
+_call_cache: ContextVar[dict[str, Any] | None] = ContextVar(
+    "am_call_cache", default=None
 )
 
 
-def set_failed_calls(store: dict[str, Any] | None):
-    return _failed_calls.set(store)
+def set_call_cache(store: dict[str, Any] | None):
+    return _call_cache.set(store)
 
 
-def reset_failed_calls(token: Any) -> None:
-    _failed_calls.reset(token)
+def reset_call_cache(token: Any) -> None:
+    _call_cache.reset(token)
 
 
 # Hook de aprobación: recibe (tool, args) y devuelve el payload de la
@@ -340,16 +349,14 @@ class PolicyEngine:
         timeout = policy.timeout_s or self.config.defaults.tool_timeout_s
 
         async def guarded(**kwargs: Any) -> Any:
-            # Misma tool + mismos argumentos que ya fallaron en este turno:
-            # se devuelve el error cacheado SIN re-ejecutar y, sobre todo, sin
-            # gastar presupuesto. Un agente que reintenta una llamada condenada
-            # (p. ej. los precios de una fecha aún no publicada) agotaba las 12
-            # llamadas del turno y el flujo no llegaba nunca al agente
-            # siguiente: el email ni se redactaba.
-            fallidas = _failed_calls.get()
+            # Misma tool + mismos argumentos ya ejecutados en este turno: se
+            # devuelve el resultado memorizado SIN re-ejecutar y sin gastar
+            # presupuesto. Las tools con aprobación quedan fuera: tienen su
+            # propio control en `_handled_approvals`.
+            cache = None if policy.requires_approval else _call_cache.get()
             call_key = f"{tool.name}:{_preview(kwargs, 300)}"
-            if fallidas is not None and call_key in fallidas:
-                return fallidas[call_key]
+            if cache is not None and call_key in cache:
+                return cache[call_key]
 
             # Aprobación ya resuelta en este turno: se devuelve el resultado
             # sin volver a molestar al humano y SIN gastar presupuesto. Con el
@@ -412,8 +419,8 @@ class PolicyEngine:
                     f"La tool '{tool.name}' no respondió en {timeout} s. NO repitas esta "
                     "llamada con los mismos argumentos: continúa sin ese dato."
                 )
-                if fallidas is not None:
-                    fallidas[call_key] = fallo
+                if cache is not None:
+                    cache[call_key] = fallo
                 return fallo
             except Exception as exc:  # noqa: BLE001 — se devuelve como observación
                 self._audit(agent, tool.name, "error",
@@ -423,15 +430,11 @@ class PolicyEngine:
                     f"La tool '{tool.name}' falló ({type(exc).__name__}: {exc}). NO repitas "
                     "esta llamada con los mismos argumentos: continúa sin ese dato."
                 )
-                if fallidas is not None:
-                    fallidas[call_key] = fallo
+                if cache is not None:
+                    cache[call_key] = fallo
                 return fallo
             self._audit(agent, tool.name, "allow",
                         {"args": _preview(kwargs), "result": _preview(result)})
-            # Una tool MCP puede devolver el fallo como valor (`{"error": ...}`)
-            # en vez de lanzar: cuenta igual para no reintentarla en bucle.
-            if fallidas is not None and _es_error(result):
-                fallidas[call_key] = result
             result = _truncate_result(result, max_result, tool.name)
             if policy.wrap_output_as_external:
                 result = wrap_external_content(str(result), source=f"tool:{tool.name}")
@@ -440,6 +443,10 @@ class PolicyEngine:
             # pedir aprobación otra vez.
             if policy.requires_approval and handled is not None:
                 handled[approval_key] = result
+            # Memoriza el resultado (haya ido bien o mal) para que una
+            # repetición idéntica no vuelva a ejecutarse ni gaste presupuesto.
+            if cache is not None:
+                cache[call_key] = result
             return result
 
         return guarded

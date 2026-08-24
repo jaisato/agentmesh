@@ -71,7 +71,7 @@ def test_presupuesto_de_llamadas():
     budget = ToolCallBudget(max_calls=2)
     budget.consume("t1")
     budget.consume("t2")
-    with pytest.raises(PolicyViolation, match="presupuesto"):
+    with pytest.raises(PolicyViolation, match="agotado tus llamadas"):
         budget.consume("t3")
 
 
@@ -236,9 +236,9 @@ def test_presupuesto_no_se_consume_en_llamadas_denegadas(engine):
     budget = ToolCallBudget(max_calls=2)
     budget.consume("t1")
     budget.consume("t2")
-    with pytest.raises(PolicyViolation, match="presupuesto"):
+    with pytest.raises(PolicyViolation, match="agotado tus llamadas"):
         budget.consume("t3")
-    with pytest.raises(PolicyViolation, match="presupuesto"):
+    with pytest.raises(PolicyViolation, match="agotado tus llamadas"):
         budget.consume("t4")
     assert budget.used == 2, "el contador no debe crecer por encima del tope"
 
@@ -332,10 +332,10 @@ async def test_una_llamada_fallida_no_se_reintenta_ni_gasta_presupuesto(engine):
     """
     from agentmesh.guardrails.policy_engine import (
         ToolCallBudget,
+        reset_call_cache,
         reset_current_budget,
-        reset_failed_calls,
+        set_call_cache,
         set_current_budget,
-        set_failed_calls,
     )
 
     ejecuciones: list = []
@@ -350,13 +350,13 @@ async def test_una_llamada_fallida_no_se_reintenta_ni_gasta_presupuesto(engine):
     [wrapped] = engine.wrap_tools("datos", [tool])
     presupuesto = ToolCallBudget(max_calls=12)
     tok_b = set_current_budget(presupuesto)
-    tok_f = set_failed_calls({})
+    tok_f = set_call_cache({})
     try:
         for _ in range(6):
             resultado = await wrapped.ainvoke({"lat": 39.4, "lon": -0.4})
     finally:
         reset_current_budget(tok_b)
-        reset_failed_calls(tok_f)
+        reset_call_cache(tok_f)
 
     assert len(ejecuciones) == 1, "la tool condenada se re-ejecutó"
     assert presupuesto.used == 1, f"se gastó presupuesto en los reintentos ({presupuesto.used})"
@@ -367,10 +367,10 @@ async def test_un_error_devuelto_como_valor_tampoco_se_reintenta(engine):
     """Las tools MCP devuelven {"error": ...} en vez de lanzar."""
     from agentmesh.guardrails.policy_engine import (
         ToolCallBudget,
+        reset_call_cache,
         reset_current_budget,
-        reset_failed_calls,
+        set_call_cache,
         set_current_budget,
-        set_failed_calls,
     )
 
     ejecuciones: list = []
@@ -384,13 +384,13 @@ async def test_un_error_devuelto_como_valor_tampoco_se_reintenta(engine):
     )
     [wrapped] = engine.wrap_tools("datos", [tool])
     tok_b = set_current_budget(ToolCallBudget(max_calls=12))
-    tok_f = set_failed_calls({})
+    tok_f = set_call_cache({})
     try:
         for _ in range(4):
             await wrapped.ainvoke({"date": "2099-01-01"})
     finally:
         reset_current_budget(tok_b)
-        reset_failed_calls(tok_f)
+        reset_call_cache(tok_f)
 
     assert len(ejecuciones) == 1, "se repitió una llamada que ya había devuelto error"
 
@@ -577,3 +577,60 @@ async def test_una_aprobacion_cacheada_no_gasta_presupuesto(engine):
 
     assert len(calls) == 1, "la tool se ejecutó más de una vez"
     assert presupuesto.used == 1, f"las repeticiones gastaron presupuesto ({presupuesto.used})"
+
+
+async def test_una_llamada_identica_no_se_repite_ni_gasta_presupuesto(engine):
+    """Un modelo pequeño reconsulta lo mismo varias veces por turno.
+
+    Con 12 llamadas de presupuesto, cuatro consultas repetidas del tiempo
+    agotaban el turno y el flujo no llegaba al agente de comunicaciones.
+    """
+    from agentmesh.guardrails.policy_engine import (
+        ToolCallBudget,
+        reset_call_cache,
+        reset_current_budget,
+        set_call_cache,
+        set_current_budget,
+    )
+
+    ejecuciones: list = []
+
+    async def consulta(lat: float = 0.0, lon: float = 0.0) -> str:
+        ejecuciones.append(1)
+        return '{"forecast": [{"t_max_c": 32.4}]}'
+
+    tool = StructuredTool.from_function(
+        coroutine=consulta, name="get_weather_forecast", description="previsión"
+    )
+    [wrapped] = engine.wrap_tools("datos", [tool])
+    presupuesto = ToolCallBudget(max_calls=12)
+    tb = set_current_budget(presupuesto)
+    tc = set_call_cache({})
+    try:
+        for _ in range(5):
+            r = await wrapped.ainvoke({"lat": 39.5, "lon": -0.375})
+        # Argumentos distintos SÍ son una llamada nueva.
+        await wrapped.ainvoke({"lat": 40.4, "lon": -3.7})
+    finally:
+        reset_current_budget(tb)
+        reset_call_cache(tc)
+
+    assert len(ejecuciones) == 2, f"se repitieron llamadas idénticas: {len(ejecuciones)}"
+    assert presupuesto.used == 2, f"las repeticiones gastaron presupuesto ({presupuesto.used})"
+    assert "32.4" in r
+
+
+def test_la_cuota_por_agente_deja_presupuesto_a_los_siguientes(engine):
+    """Un agente no puede comerse el presupuesto del turno entero.
+
+    El de datos gastaba las 12 llamadas reconsultando lo mismo y el flujo
+    nunca llegaba a redactar el email.
+    """
+    limites = engine.limits
+    assert limites.max_tool_calls_per_agent < limites.max_tool_calls, (
+        "la cuota por agente debe ser menor que el presupuesto global"
+    )
+    # Simula el cálculo del nodo de agente: tras el primero, queda margen.
+    usadas_tras_el_primero = limites.max_tool_calls_per_agent
+    restante = limites.max_tool_calls - usadas_tras_el_primero
+    assert restante > 0, "no queda presupuesto para el segundo agente"

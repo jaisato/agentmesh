@@ -10,6 +10,9 @@ defaults:
   max_iterations: 6
   # Llamadas a tools máximas por petición de usuario (presupuesto global)
   max_tool_calls: 12
+  # Cuota de UN agente dentro del turno: garantiza que quede presupuesto
+  # para los agentes siguientes (p. ej. redactar el email al final).
+  max_tool_calls_per_agent: 5
   # Tamaño máximo de cualquier argumento de tool (caracteres)
   max_arg_chars: 20000
   # Tamaño máximo del resultado de una tool que entra al contexto del LLM

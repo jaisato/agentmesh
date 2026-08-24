@@ -73,7 +73,9 @@ async def test_clarify_del_llm_no_gana_a_una_regla_concreta(monkeypatch):
     demo = ("Mira el tiempo en Valencia y el precio de la luz; con eso redacta "
             "un email a equipo@example.com y envíalo cuando lo apruebe.")
     decision = await supervisor.route(demo, Settings(), use_llm=True)
-    assert decision.agent == "comunicaciones"
+    # `datos` y no `comunicaciones`: comunicar es el paso final (ver
+    # test_los_datos_van_antes_que_el_email).
+    assert decision.agent == "datos"
 
 
 async def test_clarify_del_llm_se_respeta_si_es_de_verdad_ambigua(monkeypatch):
@@ -83,3 +85,34 @@ async def test_clarify_del_llm_se_respeta_si_es_de_verdad_ambigua(monkeypatch):
     monkeypatch.setattr(supervisor, "acomplete", pide_clarify)
     decision = await supervisor.route("hola, ayúdame con algo", Settings(), use_llm=True)
     assert decision.agent == "clarify"
+
+
+def test_los_datos_van_antes_que_el_email():
+    """Comunicar es el paso FINAL: consume resultados, no los produce.
+
+    Con comunicaciones ganando la carrera, la demo compuesta redactaba un
+    email genérico sin cifras y solo después consultaba el tiempo.
+    """
+    demo = ("Mira el tiempo que hará mañana en Valencia y el precio de la luz por la "
+            "mañana; con eso, redacta un email a equipo@example.com y envíalo cuando "
+            "yo lo apruebe")
+    assert supervisor.route_by_rules(demo).agent == "datos"
+    # Con los datos ya reunidos, ahora sí toca comunicar.
+    assert supervisor.route_by_rules(demo, visited=["datos"]).agent == "comunicaciones"
+    # Y cuando ya se ha hecho todo, se sintetiza.
+    assert supervisor.route_by_rules(
+        demo, visited=["datos", "comunicaciones"]
+    ).agent == "synthesize"
+
+
+def test_una_peticion_solo_de_email_va_directa_a_comunicaciones():
+    """La regla de orden no debe estorbar cuando no hay datos que reunir."""
+    assert supervisor.route_by_rules(
+        "Redacta un email a equipo@example.com con el resumen"
+    ).agent == "comunicaciones"
+
+
+def test_documentos_tambien_van_antes_que_el_email():
+    assert supervisor.route_by_rules(
+        "Resume el informe.md y mándalo por email al equipo"
+    ).agent == "documentos"

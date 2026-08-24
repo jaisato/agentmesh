@@ -30,9 +30,14 @@ class RouterDecision(BaseModel):
     reason: str = ""
 
 
-# Reglas deterministas (fallback y tests). El orden importa: la primera
-# que hace match gana. "comunicaciones" va antes que "documentos" porque
-# el guion de demo mezcla email + adjuntos.
+# Reglas deterministas (fallback y tests). Entre agentes PRODUCTORES gana
+# el primero que hace match; los SUMIDERO (ver abajo) se dejan siempre
+# para el final aunque aparezcan antes en esta lista.
+#: Agentes que COMUNICAN el resultado en lugar de producir datos. En una
+#: petición compuesta deben ejecutarse los últimos, cuando ya hay algo que
+#: contar; si no, redactan un mensaje vacío de contenido.
+SINK_AGENTS: frozenset[str] = frozenset({"comunicaciones"})
+
 KEYWORD_RULES: list[tuple[AgentName, re.Pattern[str]]] = [
     (
         "comunicaciones",
@@ -80,6 +85,11 @@ en UNO de estos agentes y responde SOLO con un objeto JSON:
 - "clarify": la petición es ambigua; hay que preguntar al usuario.
 - "synthesize": no hace falta ningún agente más; redactar la respuesta final.
 
+ORDEN: si la petición pide reunir datos Y COMUNICARLOS (p. ej. «mira el tiempo y con eso
+redacta un email»), elige PRIMERO el agente que obtiene los datos y deja
+"comunicaciones" para el final. Comunicar antes de tener los datos produce un mensaje
+vacío de contenido.
+
 Si en la conversación ya hay resultados de un agente (mensajes de tools) y la petición
 tiene partes pendientes de OTRO agente, elige ese otro agente. Si todo está resuelto,
 elige "synthesize".
@@ -95,9 +105,19 @@ def route_by_rules(text: str, visited: list[str] | None = None) -> RouterDecisio
     """
     visited = visited or []
     matches = [agent for agent, pattern in KEYWORD_RULES if pattern.search(text)]
-    for agent in matches:
-        if agent not in visited:
-            return RouterDecision(agent=agent, reason="regla determinista por palabras clave")
+    # Los agentes SUMIDERO comunican resultados: consumen datos en vez de
+    # producirlos, así que van al final. «Mira el tiempo y el precio de la
+    # luz y con eso redacta un email» casa con los dos dominios; si ganaba
+    # comunicaciones, se redactaba un email genérico SIN los datos y solo
+    # después se consultaba el tiempo.
+    pendientes = [a for a in matches if a not in visited]
+    productores = [a for a in pendientes if a not in SINK_AGENTS]
+    if productores:
+        return RouterDecision(agent=productores[0],
+                              reason="regla determinista: primero reunir los datos")
+    if pendientes:
+        return RouterDecision(agent=pendientes[0],
+                              reason="regla determinista por palabras clave")
     if matches:
         return RouterDecision(agent="synthesize", reason="agentes de la petición ya visitados")
     if visited:
