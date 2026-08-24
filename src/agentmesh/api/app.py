@@ -150,15 +150,20 @@ def create_app(
         task = asyncio.create_task(graph_input[0].ainvoke(graph_input[1], _config_for(thread_id)))
         registry.register(thread_id, task)
         result = await task
+        interrupts = result.get("__interrupt__") or ()
         final = ""
-        for message in reversed(result.get("messages", [])):
-            if type(message).__name__ == "AIMessage" and isinstance(message.content, str):
-                final = message.content
-                break
+        # Si el turno quedó PAUSADO, no hay respuesta final: rebuscar el
+        # último AIMessage devolvía un mensaje intermedio del agente (a
+        # veces el texto crudo de un error de tool) y la UI lo pintaba como
+        # si fuera la respuesta. Con una pausa, manda el formulario.
+        if not interrupts:
+            for message in reversed(result.get("messages", [])):
+                if type(message).__name__ == "AIMessage" and isinstance(message.content, str):
+                    final = message.content
+                    break
         # Un turno puede encadenar interrupts (aclaración -> aprobación).
         # Devolverlo permite a la UI saber que sigue pausado en vez de
         # pintar el turno como terminado.
-        interrupts = result.get("__interrupt__") or ()
         pendiente = None
         for intr in interrupts:
             valor = getattr(intr, "value", None)

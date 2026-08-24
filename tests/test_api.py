@@ -284,3 +284,27 @@ def test_approve_informa_de_un_interrupt_encadenado():
     with make_client(graph) as client:
         body = client.post("/sessions/t1/approve", json={"approved": True}).json()
     assert body["pending_interrupt"]["type"] == "clarify"
+
+
+def test_un_turno_pausado_no_devuelve_respuesta_final():
+    """Con el turno pausado manda el formulario, no un mensaje intermedio.
+
+    Rebuscar el último AIMessage devolvía texto interno del agente (a veces
+    el error crudo de una tool) y la UI lo pintaba como si fuera la
+    respuesta al usuario.
+    """
+    class GraphPausado(FakeGraph):
+        async def ainvoke(self, graph_input, config):
+            self.last_invoke_input = graph_input
+            return {
+                "messages": [AIMessage(content="send_email is not a valid tool...")],
+                "__interrupt__": (
+                    SimpleNamespace(value={"type": "approval", "tool": "send_email"}),
+                ),
+            }
+
+    graph = GraphPausado(snap=snapshot(interrupt=APPROVAL_INTERRUPT, next_nodes=("x",)))
+    with make_client(graph) as client:
+        body = client.post("/sessions/t1/approve", json={"approved": True}).json()
+    assert body["final"] == "", f"se coló un mensaje intermedio: {body['final']!r}"
+    assert body["pending_interrupt"]["type"] == "approval"

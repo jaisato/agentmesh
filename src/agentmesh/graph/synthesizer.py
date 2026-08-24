@@ -18,8 +18,11 @@ from agentmesh.llm import acomplete
 logger = logging.getLogger(__name__)
 
 SYNTH_SYSTEM_PROMPT = """Eres el sintetizador de AgentMesh. Recibes la petición del usuario y
-los resultados de las tools ejecutadas por los agentes. Redacta en español una respuesta
-final clara y completa que:
+los resultados de las tools ejecutadas por los agentes.
+
+RESPONDE SIEMPRE EN ESPAÑOL, aunque los datos de las tools vengan en inglés.
+
+Redacta una respuesta final clara y completa que:
 1. Responda a la petición usando SOLO los datos de los resultados.
 2. Cite entre corchetes la tool que produjo cada dato, p. ej. [get_weather_forecast].
    Cita ÚNICAMENTE nombres de tool que aparezcan literalmente en los resultados que
