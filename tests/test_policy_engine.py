@@ -531,3 +531,49 @@ async def test_lo_aprobado_es_exactamente_lo_que_se_ejecuta(engine):
             f"se ejecutó un {campo} distinto del aprobado: "
             f"{ejecutado[campo]!r} != {mostrado[campo]!r}"
         )
+
+
+def test_es_error_detecta_el_formato_real_de_mcp():
+    """El adaptador MCP envuelve el resultado en bloques de contenido.
+
+    Sin mirar dentro de la lista, un fallo devuelto como valor pasaba
+    desapercibido y el agente reintentaba hasta agotar el presupuesto.
+    """
+    from agentmesh.guardrails.policy_engine import _es_error
+
+    assert _es_error([{"type": "text", "text": '{"error": "ya fue enviado"}'}])
+    assert _es_error({"error": "x"})
+    assert _es_error('{"error": "x"}')
+    assert not _es_error([{"type": "text", "text": '{"status": "sent"}'}])
+    assert not _es_error("todo bien")
+
+
+async def test_una_aprobacion_cacheada_no_gasta_presupuesto(engine):
+    """Con el consumo antes de la caché, re-proponer send_email agotaba
+    igualmente las 12 llamadas del turno.
+    """
+    from agentmesh.guardrails.policy_engine import (
+        ToolCallBudget,
+        reset_current_budget,
+        reset_handled_approvals,
+        set_current_budget,
+        set_handled_approvals,
+    )
+
+    calls: list = []
+    [wrapped] = engine.wrap_tools(
+        "comunicaciones", [_fake_tool("send_email", calls)],
+        approval_hook=lambda t, a: {"approved": True, "approval_token": "v2.1.x"},
+    )
+    presupuesto = ToolCallBudget(max_calls=12)
+    tb = set_current_budget(presupuesto)
+    th = set_handled_approvals({})
+    try:
+        for _ in range(8):
+            await wrapped.ainvoke({"draft_id": "d-1", "to": "equipo@example.com"})
+    finally:
+        reset_current_budget(tb)
+        reset_handled_approvals(th)
+
+    assert len(calls) == 1, "la tool se ejecutó más de una vez"
+    assert presupuesto.used == 1, f"las repeticiones gastaron presupuesto ({presupuesto.used})"

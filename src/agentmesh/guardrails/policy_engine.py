@@ -351,6 +351,15 @@ class PolicyEngine:
             if fallidas is not None and call_key in fallidas:
                 return fallidas[call_key]
 
+            # Aprobación ya resuelta en este turno: se devuelve el resultado
+            # sin volver a molestar al humano y SIN gastar presupuesto. Con el
+            # consumo antes de esta comprobación, un agente que re-proponía
+            # send_email agotaba igualmente las 12 llamadas del turno.
+            handled = _handled_approvals.get()
+            approval_key = f"{tool.name}:{kwargs.get('draft_id') or _preview(kwargs, 200)}"
+            if policy.requires_approval and handled is not None and approval_key in handled:
+                return handled[approval_key]
+
             try:
                 budget = get_current_budget()
                 if budget is None:
@@ -362,14 +371,7 @@ class PolicyEngine:
                 budget.consume(tool.name)
                 self.check_call(agent, tool.name, kwargs)
 
-                handled = _handled_approvals.get()
-                approval_key = f"{tool.name}:{kwargs.get('draft_id') or _preview(kwargs, 200)}"
                 if policy.requires_approval:
-                    # Ya resuelto en este turno: no volver a molestar al humano.
-                    # Un agente que re-propone send_email tras enviarlo hacía
-                    # que cada repetición pidiera aprobación otra vez.
-                    if handled is not None and approval_key in handled:
-                        return handled[approval_key]
                     if approval_hook is None:
                         raise PolicyViolation(
                             tool.name, "requiere aprobación humana y no hay canal HITL activo"
@@ -480,14 +482,20 @@ def _preview(value: Any, limit: int = 400) -> str:
 def _es_error(result: Any) -> bool:
     """¿La tool devolvió un fallo como VALOR en vez de lanzar excepción?
 
-    Las tools MCP responden ``{"error": ...}``; a través del adaptador llegan
-    serializadas, así que se mira tanto el dict como el texto.
+    Las tools MCP responden ``{"error": ...}``, pero el adaptador de
+    LangChain lo envuelve en una LISTA de bloques de contenido
+    (``[{"type": "text", "text": "{\"error\": ...}"}]``). Sin mirar dentro
+    de la lista, un fallo devuelto como valor pasaba desapercibido y el
+    agente reintentaba la misma llamada hasta agotar el presupuesto.
     """
     if isinstance(result, dict):
         return "error" in result
     if isinstance(result, str):
         cabeza = result.lstrip()[:400]
         return '"error"' in cabeza or "'error'" in cabeza
+    if isinstance(result, (list, tuple)):
+        return any(_es_error(bloque.get("text") if isinstance(bloque, dict) else bloque)
+                   for bloque in result)
     return False
 
 

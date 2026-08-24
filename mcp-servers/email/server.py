@@ -132,8 +132,22 @@ def draft_email(to: str, subject: str, body: str) -> dict[str, Any]:
     # borrador nuevo por intento y nunca recibía la señal «ya está, ahora
     # envíalo». `INSERT OR IGNORE` no pisa un borrador ya enviado.
     firma = f"{to}\x00{subject}\x00{body}".encode()
-    draft_id = hashlib.sha256(firma).hexdigest()[:12]
     with contextlib.closing(_db()) as conn, conn:
+        # Idempotente solo mientras el borrador siga SIN enviar. Reutilizar
+        # uno ya enviado hacía imposible reenviar el mismo contenido: el
+        # agente pedía send_email, mcp-email respondía "ya fue enviado" y
+        # el modelo reintentaba hasta agotar el presupuesto del turno.
+        intento = 0
+        while True:
+            draft_id = hashlib.sha256(
+                firma if intento == 0 else firma + str(intento).encode()
+            ).hexdigest()[:12]
+            fila = conn.execute(
+                "SELECT status FROM drafts WHERE draft_id = ?", (draft_id,)
+            ).fetchone()
+            if fila is None or fila["status"] != "sent":
+                break
+            intento += 1
         cur = conn.execute(
             "INSERT OR IGNORE INTO drafts (draft_id, to_addr, subject, body, created_at)"
             " VALUES (?, ?, ?, ?, ?)",

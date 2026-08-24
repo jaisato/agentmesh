@@ -197,3 +197,45 @@ def test_demo_mode_simula_sin_smtp_y_no_se_repite(server, smtp_guard, monkeypatc
     # En modo demo tampoco debe poder repetirse indefinidamente.
     repetido = server.send_email(draft["draft_id"], approval_token=token)
     assert "ya fue enviado" in repetido["error"]
+
+
+def test_se_puede_reenviar_el_mismo_contenido(server, monkeypatch):
+    """Un borrador ya enviado no debe bloquear reenviar el mismo mensaje.
+
+    La idempotencia por contenido devolvía el borrador ya 'sent', el envío
+    respondía "ya fue enviado" y el agente reintentaba hasta agotar el
+    presupuesto del turno.
+    """
+    enviados = []
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=None):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def send_message(self, m):
+            enviados.append(m)
+
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    a = server.draft_email("equipo@example.com", "Informe", "Cuerpo")
+    tok = issue_approval_token(a["draft_id"], SECRET)
+    assert server.send_email(a["draft_id"], approval_token=tok)["status"] == "sent"
+
+    # Mismo contenido otra vez: debe salir un borrador NUEVO, no el enviado.
+    b = server.draft_email("equipo@example.com", "Informe", "Cuerpo")
+    assert b["draft_id"] != a["draft_id"], "reutilizó un borrador ya enviado"
+    tok_b = issue_approval_token(b["draft_id"], SECRET)
+    assert server.send_email(b["draft_id"], approval_token=tok_b)["status"] == "sent"
+    assert len(enviados) == 2
+
+
+def test_idempotente_mientras_no_se_haya_enviado(server):
+    """Redactar dos veces sin enviar sigue devolviendo el mismo borrador."""
+    a = server.draft_email("equipo@example.com", "Sin enviar", "X")
+    b = server.draft_email("equipo@example.com", "Sin enviar", "X")
+    assert a["draft_id"] == b["draft_id"]
