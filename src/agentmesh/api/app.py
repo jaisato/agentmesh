@@ -280,6 +280,11 @@ def create_app(
             content = message.content if isinstance(message.content, str) else str(message.content)
             if role == "assistant" and not content:
                 continue
+            # La prosa intermedia de los agentes no es la respuesta al
+            # usuario: la redacta el sintetizador. Mostrarla duplicaba cada
+            # respuesta en el chat.
+            if (getattr(message, "additional_kwargs", None) or {}).get("am_internal"):
+                continue
             messages.append(
                 HistoryMessage(role=role, content=content,
                                tool=getattr(message, "name", None) if role == "tool" else None)

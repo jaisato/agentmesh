@@ -274,7 +274,12 @@ async def build_graph(
             # de OTROS agentes (tools que este ni siquiera tiene), y el modelo
             # se limitaba a resumirlas en vez de hacer su parte: el agente de
             # comunicaciones se ejecutaba sin llegar a redactar nada.
-            entrada = [HumanMessage(content=_briefing(state, name))]
+            # id explícito: excluirlo por identidad de objeto no funciona
+            # (el grafo devuelve otro objeto con id asignado) y el briefing
+            # acababa persistido y mostrado como si lo hubiera escrito el
+            # usuario.
+            entrada = [HumanMessage(content=_briefing(state, name),
+                                    id=f"am-briefing-{name}")]
             try:
                 # Se STREAMEA el estado en vez de esperar el resultado final:
                 # si el agente se pasa de vueltas (modelo pequeño que no
@@ -327,6 +332,10 @@ async def build_graph(
                 m for m in result["messages"]
                 if (id(m) if getattr(m, "id", None) is None else m.id) not in previos
             ]
+            for m in new_messages:
+                if isinstance(m, AIMessage):
+                    m.additional_kwargs = {**(m.additional_kwargs or {}),
+                                           "am_internal": True}
             artifacts = [
                 {"tool": message.name or "tool", "content": str(message.content)[:4000]}
                 for message in new_messages

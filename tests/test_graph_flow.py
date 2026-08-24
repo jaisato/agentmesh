@@ -383,3 +383,44 @@ def test_el_mensaje_de_aprobacion_dice_que_va_a_pasar():
     # Sin datos del mensaje sigue siendo comprensible.
     generico = _describir("send_email", {"draft_id": "d1"})
     assert "borrador" in generico.lower()
+
+
+async def test_el_briefing_interno_no_aparece_como_mensaje_del_usuario(engine):
+    """El encargo que se pasa a cada agente es fontanería, no conversación.
+
+    Se colaba en el estado y el chat lo mostraba como si lo hubiera escrito
+    el usuario, con los JSON crudos de las tools dentro.
+    """
+    sent: list = []
+    graph = await _build(sent, engine)
+    config = {"configurable": {"thread_id": "t-briefing"}}
+
+    await graph.ainvoke(
+        {"messages": [("user", "Redacta un email al equipo")]}, config
+    )
+    await graph.ainvoke(Command(resume={"approved": False}), config)
+
+    estado = await graph.aget_state(config)
+    humanos = [
+        str(m.content) for m in estado.values["messages"] if isinstance(m, HumanMessage)
+    ]
+    assert len(humanos) == 1, f"se coló un mensaje sintético: {humanos}"
+    assert "Datos YA obtenidos" not in " ".join(humanos)
+
+
+async def test_la_prosa_del_agente_se_marca_como_interna(engine):
+    """El sintetizador es el único redactor: la respuesta no se duplica."""
+    from langchain_core.messages import AIMessage as AIMsg
+
+    sent: list = []
+    graph = await _build(sent, engine)
+    config = {"configurable": {"thread_id": "t-interno"}}
+    await graph.ainvoke({"messages": [("user", "Redacta un email al equipo")]}, config)
+    final = await graph.ainvoke(Command(resume={"approved": False}), config)
+
+    visibles = [
+        m for m in final["messages"]
+        if isinstance(m, AIMsg) and str(m.content).strip()
+        and not (m.additional_kwargs or {}).get("am_internal")
+    ]
+    assert len(visibles) == 1, f"hay {len(visibles)} respuestas visibles, esperaba solo la final"
