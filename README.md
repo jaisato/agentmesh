@@ -154,7 +154,7 @@ completa en [.env.example](.env.example). Las más relevantes:
 
 | Variable | Por defecto | Uso |
 |---|---|---|
-| `AM_LLM_MODEL` | `ollama/qwen2.5:7b-instruct` | Modelo LiteLLM (`groq/...`, `openrouter/...`) |
+| `AM_LLM_MODEL` | `ollama/qwen2.5:7b-instruct` | Modelo LiteLLM (`gemini/...`, `groq/...`, `openrouter/...`) |
 | `AM_LLM_API_BASE` | `http://host.docker.internal:11434` | Endpoint del proveedor |
 | `AM_APPROVAL_SECRET` | — (cámbialo) | Secreto HMAC compartido app ↔ mcp-email |
 | `AM_APPROVAL_TTL` | `900` | Caducidad del token de aprobación (s) |
@@ -167,6 +167,31 @@ completa en [.env.example](.env.example). Las más relevantes:
 
 La política de permisos (tools por agente, allowlist de destinatarios y hosts,
 límites y aprobaciones) vive en [policies/policies.yaml](policies/policies.yaml).
+
+### Cambiar de proveedor de LLM
+
+No requiere tocar código: LiteLLM abstrae el proveedor (ADR-0002). Con un
+modelo por API el turno baja de ~11 s a 2-3 s, y no hace falta GPU.
+
+```bash
+# Gemini (Google AI Studio) — clave en https://aistudio.google.com/apikey
+AM_LLM_MODEL=gemini/gemini-2.5-flash
+AM_LLM_API_KEY=tu_clave
+
+# Groq
+AM_LLM_MODEL=groq/llama-3.3-70b-versatile
+AM_LLM_API_KEY=tu_clave
+```
+
+`AM_LLM_API_BASE` se ignora sola cuando el modelo no es de Ollama, así que
+no hay que acordarse de limpiarla.
+
+**Aviso sobre cuotas**: un turno encadena varias llamadas al modelo
+(supervisor, bucle del agente, sintetizador). En los planes gratuitos con
+límite por minuto es fácil tocar techo y recibir 429; la plataforma degrada
+sola (el router cae a reglas y los fallos de tool se devuelven como
+observación), pero la respuesta será peor. Para uso continuado, un plan de
+pago o un modelo con más cuota (`gemini-2.5-flash-lite`).
 
 ## Evaluación
 

@@ -19,6 +19,11 @@ logger = logging.getLogger(__name__)
 #: quien lo deje puesto permite a cualquiera forjar tokens de aprobación.
 PLACEHOLDER_SECRET = "cambia-este-secreto-en-produccion"
 
+#: Endpoint por defecto de Ollama. Se reconoce para no enviárselo a un
+#: proveedor que no es Ollama: dejar este `api_base` al cambiar de modelo
+#: mandaba las peticiones de Gemini/Groq al puerto local de Ollama.
+OLLAMA_DEFAULT_BASE = "http://host.docker.internal:11434"
+
 
 class Settings(BaseSettings):
     """Ajustes de la aplicación (API, grafo y guardarraíles)."""
@@ -30,7 +35,7 @@ class Settings(BaseSettings):
     # multi-paso del grafo; qwen3:8b, con su modo "thinking", falla
     # a menudo al encadenar draft_email -> send_email.
     llm_model: str = "ollama/qwen2.5:7b-instruct"
-    llm_api_base: str = "http://host.docker.internal:11434"
+    llm_api_base: str = OLLAMA_DEFAULT_BASE
     llm_api_key: str = ""
     llm_timeout: int = 120
     llm_temperature: float = 0.1
@@ -77,6 +82,21 @@ class Settings(BaseSettings):
     #: Bearer opcional de la API. Vacío = sin autenticación (demo local);
     #: definido = obligatorio en todos los endpoints salvo /health.
     api_token: str = ""
+
+    @property
+    def effective_api_base(self) -> str:
+        """``api_base`` aplicable al modelo actual.
+
+        El endpoint de Ollama no vale para Gemini, Groq ni OpenRouter: si se
+        cambia el modelo y se olvida esta variable, las peticiones acababan
+        en el puerto local de Ollama con un error incomprensible.
+        """
+        if not self.llm_model.startswith("ollama/") and self.llm_api_base in (
+            OLLAMA_DEFAULT_BASE,
+            "http://localhost:11434",
+        ):
+            return ""
+        return self.llm_api_base
 
     @model_validator(mode="after")
     def _validar_secretos(self) -> Settings:

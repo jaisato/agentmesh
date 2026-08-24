@@ -40,8 +40,8 @@ async def acomplete(
     # descarga a los 5 min y la siguiente petición paga la carga entera.
     if settings.llm_model.startswith("ollama/") and settings.llm_keep_alive:
         params.setdefault("keep_alive", settings.llm_keep_alive)
-    if settings.llm_api_base:
-        params["api_base"] = settings.llm_api_base
+    if settings.effective_api_base:
+        params["api_base"] = settings.effective_api_base
     if settings.llm_api_key:
         params["api_key"] = settings.llm_api_key
     if json_mode:
@@ -68,7 +68,7 @@ def chat_model(settings: Settings) -> Any:
         extra["max_tokens"] = settings.agent_max_tokens
     return ChatLiteLLM(
         model=settings.llm_model,
-        api_base=settings.llm_api_base or None,
+        api_base=settings.effective_api_base or None,
         api_key=settings.llm_api_key or None,
         temperature=settings.llm_temperature,
         request_timeout=settings.llm_timeout,

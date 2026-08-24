@@ -104,3 +104,36 @@ async def test_keep_alive_no_se_envia_a_proveedores_api(monkeypatch):
     _litellm_falso(monkeypatch, capturado=capturado)
     await acomplete(MENSAJES, Settings(llm_model="groq/llama-3.3-70b"))
     assert "keep_alive" not in capturado
+
+
+def test_el_endpoint_de_ollama_no_se_envia_a_otro_proveedor():
+    """Cambiar de modelo y olvidar AM_LLM_API_BASE mandaba las peticiones de
+    Gemini/Groq al puerto local de Ollama, con un error incomprensible.
+    """
+    from agentmesh.config import OLLAMA_DEFAULT_BASE
+
+    gemini = Settings(llm_model="gemini/gemini-2.5-flash", llm_api_base=OLLAMA_DEFAULT_BASE)
+    assert gemini.effective_api_base == ""
+
+    # Con Ollama sí se usa.
+    local = Settings(llm_model="ollama/qwen2.5:7b-instruct", llm_api_base=OLLAMA_DEFAULT_BASE)
+    assert local.effective_api_base == OLLAMA_DEFAULT_BASE
+
+    # Un endpoint propio (proxy, gateway) se respeta siempre.
+    propio = Settings(llm_model="gemini/gemini-2.5-flash", llm_api_base="https://mi-proxy/v1")
+    assert propio.effective_api_base == "https://mi-proxy/v1"
+
+
+async def test_gemini_no_recibe_ni_api_base_ni_keep_alive(monkeypatch):
+    from agentmesh.config import OLLAMA_DEFAULT_BASE
+
+    capturado: dict = {}
+    _litellm_falso(monkeypatch, capturado=capturado)
+    await acomplete(MENSAJES, Settings(
+        llm_model="gemini/gemini-2.5-flash",
+        llm_api_base=OLLAMA_DEFAULT_BASE,
+        llm_api_key="clave-gemini",
+    ))
+    assert "api_base" not in capturado
+    assert "keep_alive" not in capturado
+    assert capturado["api_key"] == "clave-gemini"
