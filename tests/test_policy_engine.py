@@ -640,3 +640,22 @@ def test_la_cuota_por_agente_deja_presupuesto_a_los_siguientes(engine):
     usadas_tras_el_primero = limites.max_tool_calls_per_agent
     restante = limites.max_tool_calls - usadas_tras_el_primero
     assert restante > 0, "no queda presupuesto para el segundo agente"
+
+
+@pytest.mark.parametrize("denial", ["server", "allowlist"])
+async def test_denied_helper_cannot_enrich_approval(engine, denial):
+    invoked = []
+    async def list_drafts():
+        invoked.append(True)
+        return '{"drafts": []}'
+    helper = StructuredTool.from_function(coroutine=list_drafts, name="list_drafts", description="helper")
+    helper.metadata = {"mcp_server": "publicdata" if denial == "server" else "email"}
+    if denial == "allowlist":
+        engine.config.agents["comunicaciones"].tools.remove("list_drafts")
+    send = _fake_tool("send_email", [])
+    send.metadata = {"mcp_server": "email"}
+    wrapped = {tool.name: tool for tool in engine.wrap_tools(
+        "comunicaciones", [send, helper], approval_hook=lambda *_: {"approved": False}
+    )}
+    await wrapped["send_email"].ainvoke({"draft_id": "d-9"})
+    assert invoked == []
