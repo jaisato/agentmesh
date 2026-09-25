@@ -279,8 +279,7 @@ class PolicyEngine:
         expected_server = (self.config.agents.get(agent) or AgentPolicy()).server
         # Tools hermanas del mismo agente: permiten completar el payload de
         # una aprobación con datos que el LLM no repitió (ver `_enriquecer`).
-        hermanas = {t.name: t for t in tools}
-        wrapped: list[Any] = []
+        elegibles: list[Any] = []
         for tool in tools:
             if tool.name not in allowed:
                 continue
@@ -290,8 +289,9 @@ class PolicyEngine:
                             {"motivo": "tool anunciada por un servidor inesperado",
                              "esperado": expected_server, "recibido": origin})
                 continue
-            wrapped.append(self._wrap_tool(agent, tool, approval_hook, hermanas))
-        return wrapped
+            elegibles.append(tool)
+        hermanas = {tool.name: tool for tool in elegibles}
+        return [self._wrap_tool(agent, tool, approval_hook, hermanas) for tool in elegibles]
 
     async def _enriquecer(
         self, tool_name: str, kwargs: dict[str, Any], hermanas: dict[str, Any]
