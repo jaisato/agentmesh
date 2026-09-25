@@ -1,6 +1,8 @@
 """Servidor email: el SMTP NUNCA se toca sin token HMAC válido (test crítico)."""
 
 import smtplib
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -239,3 +241,101 @@ def test_idempotente_mientras_no_se_haya_enviado(server):
     a = server.draft_email("equipo@example.com", "Sin enviar", "X")
     b = server.draft_email("equipo@example.com", "Sin enviar", "X")
     assert a["draft_id"] == b["draft_id"]
+
+
+def test_dos_envios_concurrentes_con_el_mismo_token_envian_una_vez(server, monkeypatch):
+    """Con el primer envío aún en el SMTP, el segundo no puede reservar.
+
+    La reserva aceptaba cualquier estado distinto de 'sent', 'sending'
+    incluido: una segunda llamada con el mismo token válido volvía a
+    reservar mientras la primera seguía en el SMTP y el email salía dos veces.
+    """
+    enviados = []
+    en_smtp = threading.Event()
+    soltar = threading.Event()
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=None):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def send_message(self, m):
+            enviados.append(m)
+            if len(enviados) == 1:
+                # El primer envío se queda dentro del SMTP hasta que el
+                # segundo haya intentado reservar.
+                en_smtp.set()
+                soltar.wait(timeout=5)
+
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    draft = server.draft_email("equipo@example.com", "A", "B")
+    token = issue_approval_token(draft["draft_id"], SECRET)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        primero = pool.submit(server.send_email, draft["draft_id"], approval_token=token)
+        try:
+            assert en_smtp.wait(timeout=5), "el primer envío no llegó al SMTP"
+            segundo = pool.submit(
+                server.send_email, draft["draft_id"], approval_token=token
+            ).result(timeout=5)
+        finally:
+            soltar.set()
+        primero = primero.result(timeout=5)
+
+    assert len(enviados) == 1, "el mismo borrador se envió dos veces"
+    assert primero["status"] == "sent"
+    assert "se está enviando" in segundo["error"]
+    assert server.list_drafts(status="sent")["total"] == 1
+
+
+def test_un_fallo_smtp_libera_la_reserva_para_reintentar(server, monkeypatch):
+    """Si el SMTP falla tras reservar, el borrador vuelve a 'draft'.
+
+    Con la reserva limitada a borradores en 'draft', uno que se quedara en
+    'sending' ya no se podría volver a enviar nunca.
+    """
+    enviados = []
+    caido = True
+
+    class FakeSMTP:
+        def __init__(self, host, port, timeout=None):
+            if caido:
+                raise ConnectionRefusedError("SMTP caído")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def send_message(self, m):
+            enviados.append(m)
+
+    monkeypatch.setattr(smtplib, "SMTP", FakeSMTP)
+    draft = server.draft_email("equipo@example.com", "A", "B")
+    token = issue_approval_token(draft["draft_id"], SECRET)
+
+    assert "no disponible" in server.send_email(draft["draft_id"], approval_token=token)["error"]
+    assert server.list_drafts(status="draft")["total"] == 1
+
+    caido = False
+    assert server.send_email(draft["draft_id"], approval_token=token)["status"] == "sent"
+    assert len(enviados) == 1
+
+
+def test_un_mensaje_invalido_no_deja_el_borrador_bloqueado(server, smtp_guard):
+    """Un asunto con saltos de línea se rechaza ANTES de reservar el envío.
+
+    Si el mensaje se construyera tras la reserva, el ValueError dejaría el
+    borrador en 'sending' para siempre.
+    """
+    draft = server.draft_email("equipo@example.com", "A\nBcc: atacante@evil.tld", "B")
+    token = issue_approval_token(draft["draft_id"], SECRET)
+    result = server.send_email(draft["draft_id"], approval_token=token)
+    assert "mensaje inválido" in result["error"]
+    assert server.list_drafts(status="draft")["total"] == 1
