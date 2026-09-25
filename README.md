@@ -1,7 +1,7 @@
 # AgentMesh — plataforma multiagente LangGraph + MCP con HITL y guardarraíles
 
-[![CI](https://github.com/jairosarabia/agentmesh/actions/workflows/ci.yml/badge.svg)](https://github.com/jairosarabia/agentmesh/actions/workflows/ci.yml)
-[![Evals](https://github.com/jairosarabia/agentmesh/actions/workflows/evals.yml/badge.svg)](https://github.com/jairosarabia/agentmesh/actions/workflows/evals.yml)
+[![CI](https://github.com/jaisato/agentmesh/actions/workflows/ci.yml/badge.svg)](https://github.com/jaisato/agentmesh/actions/workflows/ci.yml)
+[![Evals](https://github.com/jaisato/agentmesh/actions/workflows/evals.yml/badge.svg)](https://github.com/jaisato/agentmesh/actions/workflows/evals.yml)
 [![Licencia: MIT](https://img.shields.io/badge/licencia-MIT-green.svg)](LICENSE)
 
 ## ¿Qué es?
@@ -76,7 +76,7 @@ Piezas clave:
 
 ```bash
 # 1. Clona y configura
-git clone https://github.com/jairosarabia/agentmesh && cd agentmesh
+git clone https://github.com/jaisato/agentmesh && cd agentmesh
 cp .env.example .env
 # AM_APPROVAL_SECRET es obligatorio: la app se niega a arrancar con el
 # valor de ejemplo, porque está publicado en este repositorio.
@@ -240,6 +240,9 @@ docker compose -f compose.yaml -f compose.prod.yaml pull
 docker compose -f compose.yaml -f compose.prod.yaml up -d
 ```
 
+- Las imágenes salen de `ghcr.io/jaisato` (`AM_IMAGE_REGISTRY`) con la
+  etiqueta `AM_IMAGE_TAG` (`latest` por defecto); en un fork, apunta
+  `AM_IMAGE_REGISTRY` a tu `ghcr.io/<usuario>`.
 - LLM por API (`AM_LLM_MODEL=groq/...`) vía LiteLLM: misma plataforma, cero
   cambios de código.
 - MailHog se sustituye por el SMTP real (allowlist de destinatarios en
@@ -264,13 +267,19 @@ Secrets de GitHub Actions necesarios:
 | `HF_TOKEN` | deploy-hf.yml | Publicar el Space (cuenta `Jaisato`) |
 | `AM_APPROVAL_SECRET` | deploy-vps.yml | Secreto HMAC de producción |
 
+Variables de GitHub Actions (no secretas):
+
+| Variable | Workflow | Uso |
+|---|---|---|
+| `RUN_LLM_EVALS` | evals.yml | `true` activa el eval nocturno con LLM real; exige un runner self-hosted con las etiquetas `self-hosted` y `gpu` |
+
 ## CI/CD
 
 | Workflow | Disparador | Qué hace |
 |---|---|---|
-| `ci.yml` | push/PR | ruff, pytest con cobertura ≥ 85 %, tests de cada servidor MCP, eval de ataques, smoke determinista del router, build de las 5 imágenes y `pip-audit` |
-| `evals.yml` | nightly + manual | Runner self-hosted GPU: tool eval con LLM real (≥0.9). El de ataques se movió a `ci.yml` para que bloquee los PR |
-| `docker.yml` | tag `v*` | buildx multi-imagen (app + 4 MCP) → GHCR |
+| `ci.yml` | push a `master` / PR | ruff, pytest con cobertura ≥ 85 %, tests de cada servidor MCP, eval de ataques, smoke determinista del router, build de las 5 imágenes y `pip-audit` |
+| `evals.yml` | nightly + manual, solo con `RUN_LLM_EVALS=true` | Runner self-hosted GPU: tool eval con LLM real (≥0.9). El de ataques se movió a `ci.yml` para que bloquee los PR |
+| `docker.yml` | tag `v*` | buildx multi-imagen (app + 4 MCP) → GHCR del propietario del repo |
 | `deploy-vps.yml` | tras docker | SSH al VPS, `compose pull/up`, smoke test |
 | `deploy-hf.yml` | tag `v*` | Sincroniza `space/` al HF Space de demo |
 

@@ -12,7 +12,7 @@ license: mit
 
 # AgentMesh — demo pública (modo borrador)
 
-Demo acotada de [AgentMesh](https://github.com/jairosarabia/agentmesh) para
+Demo acotada de [AgentMesh](https://github.com/jaisato/agentmesh) para
 Hugging Face Spaces: muestra el **enrutado del supervisor**, la creación de
 **borradores de email** y el flujo de **aprobación humana** — todo **sin envío
 real** (sin SMTP, sin servidores MCP): es el "modo borrador" documentado en el
