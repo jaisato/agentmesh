@@ -93,8 +93,9 @@ make up                      # docker compose up -d --build
 curl http://localhost:8030/health   # status "ok" = agentes con sus tools
 # UI:      http://localhost:8501
 # MailHog: http://localhost:8025  (los emails de dev llegan aquí)
-# Los 4 servidores MCP NO se publican en el host: solo son alcanzables
-# desde la red interna del compose (ver SECURITY.md).
+# Esos puertos solo escuchan en 127.0.0.1 (AM_BIND_ADDRESS): la UI no
+# pide credenciales. Los 4 servidores MCP NO se publican en el host:
+# solo son alcanzables desde la red interna del compose (ver SECURITY.md).
 
 # 5. Apaga
 make down
@@ -161,7 +162,9 @@ completa en [.env.example](.env.example). Las más relevantes:
 | `AM_CHECKPOINT_DB` / `AM_DATABASE_URL` | sqlite local | Persistencia del grafo (Postgres si defines la URL) |
 | `AM_POLICIES_PATH` | `policies/policies.yaml` | Política declarativa de permisos |
 | `AM_AUDIT_SECRET` | usa el de aprobación | Clave HMAC de la cadena de auditoría |
-| `AM_API_TOKEN` | vacío | Bearer de la API. Vacío = sin auth (demo local); **obligatorio en producción** |
+| `AM_API_TOKEN` | vacío | Bearer de la API. Vacío = sin auth (solo demo local, con los puertos en loopback); **obligatorio en producción** |
+| `AM_BIND_ADDRESS` | `127.0.0.1` | IP del host donde compose publica los puertos (API, UI, MailHog, Postgres, Ollama). La UI no autentica: para acceso remoto, túnel SSH o proxy con autenticación, no `0.0.0.0` |
+| `POSTGRES_PASSWORD` | — (obligatoria con `--profile postgres`) | Contraseña del Postgres del compose; sin ella la imagen no inicializa la base |
 | `AM_MCP_*_URL` | `http://localhost:810X/mcp` | Endpoints de los 4 servidores MCP |
 | `AEMET_API_KEY` | vacío | Opcional; sin ella `get_aemet_warnings` lo explica |
 
@@ -249,7 +252,11 @@ docker compose -f compose.yaml -f compose.prod.yaml up -d
   `policies.yaml` como red de seguridad).
 - **Obligatorio**: define `AM_API_TOKEN`. Sin él, quien alcance el puerto
   puede leer cualquier sesión y aprobar sus envíos de email.
-- Recomendado: Traefik/Caddy delante con TLS.
+- Los puertos solo escuchan en `127.0.0.1` (`AM_BIND_ADDRESS`): pon
+  Traefik/Caddy con TLS delante, apuntando a `127.0.0.1:8030`, y haz que
+  `VPS_HEALTH_URL` pase por él. La UI no autentica a sus usuarios y usa
+  `AM_API_TOKEN` en su nombre: publícala solo tras un proxy con
+  autenticación o úsala por túnel SSH (`ssh -L 8501:127.0.0.1:8501 <vps>`).
 - El workflow `deploy-vps.yml` hace SSH + `compose pull/up` + smoke test.
 
 **Hugging Face Space** (demo pública acotada): la carpeta [space/](space/)
@@ -266,6 +273,7 @@ Secrets de GitHub Actions necesarios:
 | `VPS_HEALTH_URL` | deploy-vps.yml | Smoke test tras desplegar |
 | `HF_TOKEN` | deploy-hf.yml | Publicar el Space (cuenta `Jaisato`) |
 | `AM_APPROVAL_SECRET` | deploy-vps.yml | Secreto HMAC de producción |
+| `AM_API_TOKEN` | deploy-vps.yml | Bearer de la API en producción |
 
 Variables de GitHub Actions (no secretas):
 
