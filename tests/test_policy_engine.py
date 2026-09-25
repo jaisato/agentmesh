@@ -648,7 +648,9 @@ async def test_denied_helper_cannot_enrich_approval(engine, denial):
     async def list_drafts():
         invoked.append(True)
         return '{"drafts": []}'
-    helper = StructuredTool.from_function(coroutine=list_drafts, name="list_drafts", description="helper")
+    helper = StructuredTool.from_function(
+        coroutine=list_drafts, name="list_drafts", description="helper"
+    )
     helper.metadata = {"mcp_server": "publicdata" if denial == "server" else "email"}
     if denial == "allowlist":
         engine.config.agents["comunicaciones"].tools.remove("list_drafts")
