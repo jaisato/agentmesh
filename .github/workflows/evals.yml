@@ -18,9 +18,12 @@ concurrency:
 jobs:
   tool-eval:
     # Necesita el LLM local (Ollama con qwen2.5:7b-instruct) -> runner propio con GPU.
-    # El `if` evita que se quede encolado para siempre en forks o clones
-    # que no tengan ese runner.
-    if: ${{ github.repository == 'jairosarabia/agentmesh' }}
+    # Solo corre si la variable de repositorio RUN_LLM_EVALS vale 'true'
+    # (Settings > Secrets and variables > Actions > Variables): así no se
+    # queda encolado para siempre en forks o clones sin ese runner. Antes se
+    # comparaba con un nombre de repositorio que no es el real y el job se
+    # saltaba siempre.
+    if: ${{ vars.RUN_LLM_EVALS == 'true' }}
     runs-on: [self-hosted, gpu]
     steps:
       - uses: actions/checkout@v4

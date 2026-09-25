@@ -3,6 +3,9 @@
 #   make up  ->  docker compose up -d --build
 # Servicios: api (8030), ui (8501), 4 servidores MCP (8101-8104),
 # postgres (5434), mailhog (1025/8025). Profile "gpu": ollama.
+# Los puertos se publican SOLO en 127.0.0.1 (AM_BIND_ADDRESS): la UI no
+# autentica a nadie y reenvía AM_API_TOKEN, así que quien alcanza su
+# puerto lee sesiones y aprueba envíos. Ver SECURITY.md.
 # ============================================================
 
 services:
@@ -11,7 +14,7 @@ services:
       context: .
       dockerfile: docker/Dockerfile.app
     ports:
-      - "8030:8030"
+      - "${AM_BIND_ADDRESS:-127.0.0.1}:8030:8030"
     env_file: .env
     environment:
       AM_MCP_PUBLICDATA_URL: http://mcp-publicdata:8101/mcp
@@ -48,8 +51,11 @@ services:
       context: .
       dockerfile: docker/Dockerfile.app
     command: ["streamlit", "run", "ui/app.py", "--server.port", "8501", "--server.address", "0.0.0.0"]
+    # Sin autenticación propia y con AM_API_TOKEN en cada llamada: quien
+    # alcance este puerto actúa con la credencial de la API. Para acceso
+    # remoto, túnel SSH o proxy inverso con TLS y autenticación delante.
     ports:
-      - "8501:8501"
+      - "${AM_BIND_ADDRESS:-127.0.0.1}:8501:8501"
     environment:
       AM_API_URL: http://api:8030
       AM_API_TOKEN: ${AM_API_TOKEN:-}
@@ -204,10 +210,14 @@ services:
     image: postgres:16-alpine
     profiles: ["postgres"]
     ports:
-      - "5434:5432"
+      - "${AM_BIND_ADDRESS:-127.0.0.1}:5434:5432"
     environment:
       POSTGRES_USER: agentmesh
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-agentmesh}
+      # Sin valor por defecto: el anterior era público en el repo. No vale
+      # `${POSTGRES_PASSWORD:?...}` porque compose interpola también los
+      # servicios de perfiles inactivos y rompería `make up` a quien no usa
+      # Postgres; vacía, la imagen se niega a inicializar la base.
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-}
       POSTGRES_DB: agentmesh
     volumes:
       - pg-data:/var/lib/postgresql/data
@@ -216,8 +226,8 @@ services:
   mailhog:
     image: mailhog/mailhog:v1.0.1
     ports:
-      - "1025:1025"   # SMTP (lo usa mcp-email en dev)
-      - "8025:8025"   # UI web para ver los emails enviados
+      - "${AM_BIND_ADDRESS:-127.0.0.1}:1025:1025"   # SMTP (lo usa mcp-email en dev)
+      - "${AM_BIND_ADDRESS:-127.0.0.1}:8025:8025"   # UI web para ver los emails enviados
     # Almacenamiento EN MEMORIA (el de serie). Se intentó pasar a `maildir`
     # con volumen para que el buzón sobreviviera a los reinicios, pero el
     # volumen pertenece a root y MailHog corre sin privilegios: rechazaba
@@ -229,11 +239,14 @@ services:
 
   # LLM local en contenedor (opcional): docker compose --profile gpu up
   # Por defecto la app usa el Ollama del HOST via host.docker.internal.
+  # Con este perfil, apunta la API a la red interna
+  # (AM_LLM_API_BASE=http://ollama:11434): el puerto publicado solo
+  # escucha en el loopback del host.
   ollama:
     image: ollama/ollama:latest
     profiles: ["gpu"]
     ports:
-      - "11434:11434"
+      - "${AM_BIND_ADDRESS:-127.0.0.1}:11434:11434"
     volumes:
       - ollama-data:/root/.ollama
     deploy:

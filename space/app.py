@@ -3,7 +3,7 @@
 Autocontenida a propósito (sin langgraph/MCP/SMTP): reproduce en
 miniatura el enrutado determinista del supervisor y el flujo de
 aprobación humana para que la demo pública sea segura y gratuita.
-La plataforma real vive en https://github.com/jairosarabia/agentmesh
+La plataforma real vive en https://github.com/jaisato/agentmesh
 """
 
 from __future__ import annotations
@@ -44,7 +44,7 @@ state.setdefault("pending_draft", None)
 st.title("🕸️ AgentMesh — demo (modo borrador)")
 st.caption(
     "Enrutado multiagente + aprobación humana, sin efectos reales. "
-    "[Repositorio completo](https://github.com/jairosarabia/agentmesh)"
+    "[Repositorio completo](https://github.com/jaisato/agentmesh)"
 )
 
 for message in state.chat:

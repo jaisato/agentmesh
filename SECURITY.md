@@ -63,10 +63,21 @@ con las mitigaciones concretas implementadas en este repositorio.
 
 - **La API no autentica por defecto.** `AM_API_TOKEN` activa un bearer
   obligatorio en todos los endpoints salvo `/health`, pero viene vacío para
-  que la demo local no tenga fricción. **En cualquier despliegue accesible
-  desde fuera es obligatorio**: sin él, quien alcance el puerto puede leer el
-  historial de cualquier sesión y aprobar sus envíos de email. No hay
-  autorización por usuario: un `thread_id` es la única credencial de sesión.
+  que la demo local no tenga fricción; por eso compose solo la publica en
+  `127.0.0.1`. **En cualquier despliegue accesible desde fuera es
+  obligatorio**: sin él, quien alcance el puerto puede leer el historial de
+  cualquier sesión y aprobar sus envíos de email. No hay autorización por
+  usuario: un `thread_id` es la única credencial de sesión.
+- **La UI no autentica a sus usuarios.** Streamlit recibe `AM_API_TOKEN` y
+  lo envía en cada llamada, así que quien alcance el puerto 8501 lee sesiones
+  y aprueba envíos aunque la API tenga token. Compose publica todos los
+  puertos (API, UI, MailHog, Postgres y Ollama) solo en `127.0.0.1`
+  (`AM_BIND_ADDRESS`); para acceso remoto, túnel SSH o proxy inverso con TLS
+  y autenticación delante. `AM_BIND_ADDRESS=0.0.0.0` los expone todos a la
+  red, MailHog incluido (el buzón de desarrollo, sin credenciales). El
+  Postgres opcional ya no trae contraseña por defecto: sin `POSTGRES_PASSWORD`
+  la imagen no inicializa la base (un volumen creado con la antigua la
+  conserva hasta cambiarla con `ALTER USER`).
 - **Los servidores MCP no se autentican entre sí.** Ya no publican puertos en
   el host (solo la red interna del compose), pero quien entre en esa red
   invoca sus tools saltándose el policy engine. El HMAC de `send_email` es la

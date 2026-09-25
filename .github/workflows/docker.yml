@@ -7,7 +7,11 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  OWNER: jairosarabia
+  # El propietario del repositorio y no una cuenta fija: el GITHUB_TOKEN
+  # solo puede publicar paquetes bajo ese propietario, así que con otro
+  # nombre el push a GHCR fallaba. metadata-action lo pasa a minúsculas,
+  # como exige GHCR.
+  OWNER: ${{ github.repository_owner }}
 
 jobs:
   build-push:

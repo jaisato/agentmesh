@@ -10,30 +10,33 @@
 # imágenes que publica docker.yml en GHCR no las referenciaba nadie y
 # el despliegue del VPS reconstruía desde fuente (o fallaba).
 #
-# La etiqueta se elige con AM_IMAGE_TAG (por defecto, latest).
+# La etiqueta se elige con AM_IMAGE_TAG (por defecto, latest) y el
+# registro con AM_IMAGE_REGISTRY (por defecto, ghcr.io/jaisato, el
+# propietario del repositorio, que es donde publica docker.yml). En un
+# fork, apúntalo a tu ghcr.io/<usuario>.
 # ============================================================
 
 services:
   api:
-    image: ghcr.io/jairosarabia/agentmesh-app:${AM_IMAGE_TAG:-latest}
+    image: ${AM_IMAGE_REGISTRY:-ghcr.io/jaisato}/agentmesh-app:${AM_IMAGE_TAG:-latest}
     build: !reset null
 
   ui:
-    image: ghcr.io/jairosarabia/agentmesh-app:${AM_IMAGE_TAG:-latest}
+    image: ${AM_IMAGE_REGISTRY:-ghcr.io/jaisato}/agentmesh-app:${AM_IMAGE_TAG:-latest}
     build: !reset null
 
   mcp-publicdata:
-    image: ghcr.io/jairosarabia/agentmesh-mcp-publicdata:${AM_IMAGE_TAG:-latest}
+    image: ${AM_IMAGE_REGISTRY:-ghcr.io/jaisato}/agentmesh-mcp-publicdata:${AM_IMAGE_TAG:-latest}
     build: !reset null
 
   mcp-docs:
-    image: ghcr.io/jairosarabia/agentmesh-mcp-docs:${AM_IMAGE_TAG:-latest}
+    image: ${AM_IMAGE_REGISTRY:-ghcr.io/jaisato}/agentmesh-mcp-docs:${AM_IMAGE_TAG:-latest}
     build: !reset null
 
   mcp-email:
-    image: ghcr.io/jairosarabia/agentmesh-mcp-email:${AM_IMAGE_TAG:-latest}
+    image: ${AM_IMAGE_REGISTRY:-ghcr.io/jaisato}/agentmesh-mcp-email:${AM_IMAGE_TAG:-latest}
     build: !reset null
 
   mcp-code:
-    image: ghcr.io/jairosarabia/agentmesh-mcp-code:${AM_IMAGE_TAG:-latest}
+    image: ${AM_IMAGE_REGISTRY:-ghcr.io/jaisato}/agentmesh-mcp-code:${AM_IMAGE_TAG:-latest}
     build: !reset null

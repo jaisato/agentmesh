@@ -12,8 +12,9 @@ Tools:
 - ``list_drafts``: lista los borradores y su estado.
 
 La verificación de token replica ``agentmesh/api/tokens.py`` (formato
-``v1.<ts>.<hmac_hex>`` sobre ``draft_id.ts``). Si cambias el formato,
-cambia ambos lados.
+``v2.<ts>.<hmac_hex>`` sobre ``draft_id.ts.msg_hash``, donde ``msg_hash``
+es el SHA-256 del JSON canónico de los overrides ``{to, subject, body}``).
+Si cambias el formato, cambia ambos lados.
 """
 
 from __future__ import annotations
@@ -188,6 +189,11 @@ def send_email(
     ``to``/``subject``/``body`` opcionales aplican las ediciones que el
     humano hizo durante la aprobación. En ``AM_DEMO_MODE=1`` no hay SMTP:
     se simula el envío (modo borrador de la demo pública).
+
+    Cada borrador sale como mucho una vez: solo uno en ``draft`` se reserva
+    (pasa a ``sending``), así que una segunda llamada concurrente con el
+    mismo token no envía; si el SMTP falla, vuelve a ``draft`` y se puede
+    reintentar.
     """
     # El token autoriza ESTE mensaje concreto: firma los overrides que
     # acompañan a la llamada, así que colar un destinatario, asunto o cuerpo
@@ -220,15 +226,33 @@ def send_email(
             if not _valid_address(final_to):
                 return {"error": f"destinatario inválido: '{final_to}'", "draft_id": draft_id}
 
-            # Reserva atómica del envío: dos llamadas concurrentes con el mismo
-            # token válido no pueden enviar las dos.
+            # Se construye ANTES de reservar: un mensaje inválido (p. ej. un
+            # asunto con saltos de línea) no debe dejar el borrador en
+            # 'sending', de donde ya no se podría volver a enviar.
+            try:
+                message = EmailMessage()
+                message["From"] = os.getenv("AM_EMAIL_FROM", "agentmesh@example.com")
+                message["To"] = final_to
+                message["Subject"] = final_subject
+                message.set_content(final_body)
+            except ValueError as exc:
+                return {"error": f"mensaje inválido: {exc}", "draft_id": draft_id}
+
+            # Reserva atómica del envío: solo un borrador en 'draft' pasa a
+            # 'sending'. Con `status != 'sent'`, una segunda llamada con el
+            # mismo token válido volvía a reservar mientras la primera seguía
+            # en el SMTP, y el email salía dos veces.
             reserved = conn.execute(
                 "UPDATE drafts SET status = 'sending', to_addr = ?, subject = ?, body = ?"
-                " WHERE draft_id = ? AND status != 'sent'",
+                " WHERE draft_id = ? AND status = 'draft'",
                 (final_to, final_subject, final_body, draft_id),
             ).rowcount
             if not reserved:
-                return {"error": f"el borrador '{draft_id}' ya fue enviado", "draft_id": draft_id}
+                actual = conn.execute(
+                    "SELECT status FROM drafts WHERE draft_id = ?", (draft_id,)
+                ).fetchone()["status"]
+                estado = "se está enviando" if actual == "sending" else "fue enviado"
+                return {"error": f"el borrador '{draft_id}' ya {estado}", "draft_id": draft_id}
 
         if os.getenv("AM_DEMO_MODE", "0") == "1":
             sent_at = datetime.now(UTC).isoformat()
@@ -246,11 +270,6 @@ def send_email(
 
         import smtplib  # lazy: facilita el monkeypatch en tests
 
-        message = EmailMessage()
-        message["From"] = os.getenv("AM_EMAIL_FROM", "agentmesh@example.com")
-        message["To"] = final_to
-        message["Subject"] = final_subject
-        message.set_content(final_body)
         host = os.getenv("AM_SMTP_HOST", "localhost")
         try:
             port = int(os.getenv("AM_SMTP_PORT", "1025"))
