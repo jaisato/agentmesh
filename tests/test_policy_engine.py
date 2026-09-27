@@ -661,3 +661,32 @@ async def test_denied_helper_cannot_enrich_approval(engine, denial):
     )}
     await wrapped["send_email"].ainvoke({"draft_id": "d-9"})
     assert invoked == []
+
+
+@pytest.mark.parametrize("first,second", [
+    ({"to": "uno@example.com", "body": "hola"},
+     {"to": "dos@example.com", "body": "hola"}),
+    ({"to": "uno@example.com", "body": "x" * 400 + "primero"},
+     {"to": "uno@example.com", "body": "x" * 400 + "segundo"}),
+])
+async def test_cache_preserves_complete_argument_identity(engine, first, second):
+    from agentmesh.guardrails.policy_engine import reset_call_cache, set_call_cache
+
+    calls = []
+
+    async def draft(to: str, body: str) -> str:
+        calls.append((to, body))
+        return f"draft-{len(calls)}"
+
+    tool = StructuredTool.from_function(
+        coroutine=draft, name="draft_email", description="draft test"
+    )
+    [wrapped] = engine.wrap_tools("comunicaciones", [tool])
+    token = set_call_cache({})
+    try:
+        assert await wrapped.ainvoke(first) == "draft-1"
+        assert await wrapped.ainvoke(second) == "draft-2"
+        assert await wrapped.ainvoke(first) == "draft-1"
+    finally:
+        reset_call_cache(token)
+    assert calls == [(first["to"], first["body"]), (second["to"], second["body"])]
