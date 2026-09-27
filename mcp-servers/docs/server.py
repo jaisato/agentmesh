@@ -11,7 +11,10 @@ Tools:
 
 Seguridad: todas las rutas deben vivir bajo ``AM_DOCS_WORKDIR`` (anti
 path-traversal) y hay límite de tamaño. El contenido extraído se trata
-aguas arriba como datos externos no confiables.
+aguas arriba como datos externos no confiables. Pandoc corre SIEMPRE con
+``--sandbox`` (ver ``PANDOC_ARGS``): el documento a convertir también es
+contenido no confiable y, sin sandbox, puede hacer que pandoc lea
+ficheros locales o descargue URLs.
 """
 
 from __future__ import annotations
@@ -26,6 +29,18 @@ from typing import Any
 from mcp.server.fastmcp import FastMCP
 
 SUPPORTED_TARGETS = {"pdf", "docx", "html", "md", "txt", "odt"}
+
+#: Argumentos con los que se invoca pandoc SIEMPRE, por pypandoc o por el
+#: binario. ``--sandbox`` limita la E/S de lectores y escritores al fichero
+#: de entrada: sin él, un documento hostil incrusta ``![](/etc/passwd)`` o
+#: ``![](https://atacante/…)`` y, al escribir docx/odt (que embeben las
+#: imágenes) o pdf, pandoc lee el fichero local o hace la petición HTTP
+#: desde el contenedor. Afecta a los destinos docx, odt, pdf y html (con
+#: recursos embebidos); md y txt no incrustan nada, pero el flag es
+#: inocuo y así no depende del formato. Nota: ``--sandbox`` no acota la
+#: producción del PDF por el motor LaTeX (documentado por pandoc); esa
+#: ruta queda cubierta por el contenedor sin escritura y sin privilegios.
+PANDOC_ARGS = ("--sandbox",)
 TEXT_SUFFIXES = {".txt", ".md", ".markdown", ".html", ".htm"}
 
 mcp = FastMCP(
@@ -118,12 +133,15 @@ def convert_document(path_in: str, formato_destino: str) -> dict[str, Any]:
         try:
             import pypandoc  # lazy: opcional
 
-            pypandoc.convert_file(str(source), pandoc_format, outputfile=str(target))
+            pypandoc.convert_file(
+                str(source), pandoc_format, outputfile=str(target),
+                extra_args=list(PANDOC_ARGS),
+            )
         except ImportError:
             if shutil.which("pandoc") is None:
                 return {"error": "ni pypandoc ni el binario pandoc están disponibles"}
             subprocess.run(
-                ["pandoc", str(source), "-t", pandoc_format, "-o", str(target)],
+                ["pandoc", *PANDOC_ARGS, str(source), "-t", pandoc_format, "-o", str(target)],
                 check=True,
                 capture_output=True,
                 timeout=120,

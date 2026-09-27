@@ -69,3 +69,47 @@ def test_summarize_stub_estructura(tmp_path, monkeypatch):
     assert result["estructura_sugerida"]
     assert "LLM del agente" in result["nota"]
     assert not result["truncado"]
+
+
+def test_convert_document_invoca_pandoc_con_sandbox(tmp_path, monkeypatch):
+    """Sin `--sandbox`, un documento hostil hace que pandoc lea ficheros
+    locales o descargue URLs al generar docx/odt/pdf."""
+    server = _server(tmp_path, monkeypatch)
+    (tmp_path / "informe.md").write_text("![](/etc/passwd)", encoding="utf-8")
+    comandos = []
+
+    def fake_run(cmd, **kwargs):
+        comandos.append(cmd)
+        out = cmd[cmd.index("-o") + 1]
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("convertido")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(server.shutil, "which", lambda name: "/usr/bin/pandoc")
+    monkeypatch.setattr(server.subprocess, "run", fake_run)
+    for formato in ("docx", "odt", "pdf", "html"):
+        result = server.convert_document("informe.md", formato)
+        assert "error" not in result, result
+    assert comandos and all("--sandbox" in cmd for cmd in comandos)
+
+
+def test_convert_document_pasa_sandbox_a_pypandoc(tmp_path, monkeypatch):
+    """La ruta pypandoc recibe el flag por `extra_args`."""
+    import sys
+    import types
+
+    server = _server(tmp_path, monkeypatch)
+    (tmp_path / "informe.md").write_text("# Informe", encoding="utf-8")
+    llamadas = []
+
+    def convert_file(source, to, outputfile=None, extra_args=None, **kwargs):
+        llamadas.append({"to": to, "extra_args": list(extra_args or [])})
+        with open(outputfile, "w", encoding="utf-8") as fh:
+            fh.write("convertido")
+
+    falso = types.ModuleType("pypandoc")
+    falso.convert_file = convert_file
+    monkeypatch.setitem(sys.modules, "pypandoc", falso)
+    result = server.convert_document("informe.md", "docx")
+    assert result["path_out"].endswith("informe.docx")
+    assert llamadas == [{"to": "docx", "extra_args": ["--sandbox"]}]
