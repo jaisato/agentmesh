@@ -242,8 +242,13 @@ async def get_aemet_warnings(area: str = "esp") -> dict[str, Any]:
     url = AEMET_WARNINGS.format(area=area)
     try:
         meta = await _get_json(url, {"api_key": api_key})
+    except httpx.HTTPStatusError as exc:
+        # NO interpolar `exc`: el mensaje de httpx incluye la URL completa
+        # de la petición, con `?api_key=...`, y el resultado de la tool llega
+        # al LLM, al chat y al log de auditoría.
+        return {"error": f"AEMET OpenData no disponible: HTTP {exc.response.status_code}"}
     except httpx.HTTPError as exc:
-        return {"error": f"AEMET OpenData no disponible: {exc}"}
+        return {"error": f"AEMET OpenData no disponible: {type(exc).__name__}"}
     return {
         "area": area,
         "estado": meta.get("estado"),

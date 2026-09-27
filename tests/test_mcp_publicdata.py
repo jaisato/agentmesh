@@ -128,3 +128,22 @@ async def test_aemet_sin_clave(monkeypatch):
     result = await server.get_aemet_warnings()
     assert "AEMET_API_KEY" in result["error"]
     assert "opendata.aemet.es" in result["error"]
+
+
+@respx.mock
+async def test_aemet_error_no_filtra_la_api_key(monkeypatch):
+    """El mensaje de `raise_for_status` incluye la URL con `?api_key=...`."""
+    server = _server(monkeypatch)
+    monkeypatch.setenv("AEMET_API_KEY", "clave-super-secreta")
+    respx.get(server.AEMET_WARNINGS.format(area="esp")).mock(
+        return_value=httpx.Response(401, json={"estado": 401})
+    )
+    result = await server.get_aemet_warnings("esp")
+    assert "401" in result["error"]
+    assert "clave-super-secreta" not in str(result)
+
+    respx.get(server.AEMET_WARNINGS.format(area="61")).mock(
+        side_effect=httpx.ConnectError("fallo")
+    )
+    result = await server.get_aemet_warnings("61")
+    assert "clave-super-secreta" not in str(result)
