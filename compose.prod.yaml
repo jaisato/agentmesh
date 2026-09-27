@@ -36,6 +36,14 @@ services:
   mcp-email:
     image: ${AM_IMAGE_REGISTRY:-ghcr.io/jaisato}/agentmesh-mcp-email:${AM_IMAGE_TAG:-latest}
     build: !reset null
+    # SMTP real en producción (README > «Despliegue a producción»). Sin
+    # estas variables en el .env se sigue apuntando al MailHog del compose.
+    environment:
+      AM_SMTP_HOST: ${AM_SMTP_HOST:-mailhog}
+      AM_SMTP_PORT: ${AM_SMTP_PORT:-1025}
+      AM_SMTP_TLS: ${AM_SMTP_TLS:-0}
+      AM_SMTP_USER: ${AM_SMTP_USER:-}
+      AM_SMTP_PASSWORD: ${AM_SMTP_PASSWORD:-}
 
   mcp-code:
     image: ${AM_IMAGE_REGISTRY:-ghcr.io/jaisato}/agentmesh-mcp-code:${AM_IMAGE_TAG:-latest}

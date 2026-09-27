@@ -4,8 +4,9 @@ Mini-proyecto autocontenido (FastMCP, streamable-http, puerto 8103).
 Tools:
 
 - ``draft_email``: crea un borrador con ``draft_id`` persistido en sqlite.
-- ``send_email``: envía por SMTP (MailHog en dev) SOLO si el
-  ``approval_token`` HMAC es válido. Los tokens los emite la app tras la
+- ``send_email``: envía por SMTP (MailHog en dev; con STARTTLS/SSL y
+  autenticación opcionales para un SMTP real, ver ``_smtp_config``) SOLO
+  si el ``approval_token`` HMAC es válido. Los tokens los emite la app tras la
   aprobación humana; aquí se verifica firma+vigencia con el secreto
   compartido ``AM_APPROVAL_SECRET``. Es la defensa en el recurso: sin
   token válido el SMTP no se toca, aunque el agente esté comprometido.
@@ -109,6 +110,78 @@ def _verify_token(
     if not hmac.compare_digest(expected, signature):
         return False, "firma HMAC inválida"
     return True, "ok"
+
+
+# ----------------------------------------------------------------------
+# SMTP: MailHog en dev (sin TLS ni credenciales) o un servidor real
+# ----------------------------------------------------------------------
+_TLS_MODES = {
+    "0": "none", "": "none", "false": "none", "no": "none", "off": "none", "none": "none",
+    "1": "starttls", "true": "starttls", "yes": "starttls", "on": "starttls",
+    "starttls": "starttls",
+    "ssl": "ssl", "smtps": "ssl", "implicit": "ssl",
+}
+
+
+def _smtp_config() -> dict[str, Any]:
+    """Configuración SMTP desde el entorno.
+
+    Por defecto es MailHog (``localhost:1025``, sin TLS ni login), que es
+    lo que levanta el compose. Para el SMTP real que promete el README:
+
+    - ``AM_SMTP_TLS``: ``0`` (por defecto), ``1``/``starttls`` (STARTTLS
+      sobre el puerto 587) o ``ssl`` (TLS implícito, puerto 465).
+    - ``AM_SMTP_USER`` / ``AM_SMTP_PASSWORD``: si hay usuario se hace
+      ``login`` tras negociar TLS. Nunca se envían credenciales en claro:
+      con usuario y sin TLS se rechaza el envío antes de conectar.
+    """
+    host = os.getenv("AM_SMTP_HOST", "localhost")
+    try:
+        port = int(os.getenv("AM_SMTP_PORT", "1025"))
+    except ValueError:
+        port = 1025
+    raw_tls = os.getenv("AM_SMTP_TLS", "0").strip().lower()
+    return {
+        "host": host,
+        "port": port,
+        "tls": _TLS_MODES.get(raw_tls),  # None = valor no reconocido
+        "user": os.getenv("AM_SMTP_USER", ""),
+        "password": os.getenv("AM_SMTP_PASSWORD", ""),
+    }
+
+
+def _smtp_deliver(message: EmailMessage) -> str | None:
+    """Entrega ``message`` según ``_smtp_config``. Devuelve el error o ``None``.
+
+    ``smtplib.SMTPException`` hereda de ``OSError``: un fallo de
+    autenticación o de negociación TLS se trata igual que un servidor
+    caído (el borrador vuelve a ``draft`` y se puede reintentar).
+    """
+    import smtplib  # lazy: facilita el monkeypatch en tests
+    import ssl
+
+    cfg = _smtp_config()
+    destino = f"{cfg['host']}:{cfg['port']}"
+    if cfg["tls"] is None:
+        return f"AM_SMTP_TLS='{os.getenv('AM_SMTP_TLS')}' no reconocido (0, starttls o ssl)"
+    if cfg["user"] and cfg["tls"] == "none":
+        return "AM_SMTP_USER definido sin AM_SMTP_TLS: no se envían credenciales en claro"
+    try:
+        if cfg["tls"] == "ssl":
+            cliente = smtplib.SMTP_SSL(
+                cfg["host"], cfg["port"], timeout=15, context=ssl.create_default_context()
+            )
+        else:
+            cliente = smtplib.SMTP(cfg["host"], cfg["port"], timeout=15)
+        with cliente as smtp:
+            if cfg["tls"] == "starttls":
+                smtp.starttls(context=ssl.create_default_context())
+            if cfg["user"]:
+                smtp.login(cfg["user"], cfg["password"])
+            smtp.send_message(message)
+    except OSError as exc:
+        return f"SMTP {destino} no disponible: {exc}"
+    return None
 
 
 # Una dirección simple, sin comas ni caracteres de control: los saltos de
@@ -268,24 +341,15 @@ def send_email(
                 "nota": "AM_DEMO_MODE=1: envío simulado (sin SMTP real).",
             }
 
-        import smtplib  # lazy: facilita el monkeypatch en tests
-
-        host = os.getenv("AM_SMTP_HOST", "localhost")
-        try:
-            port = int(os.getenv("AM_SMTP_PORT", "1025"))
-        except ValueError:
-            port = 1025
-        try:
-            with smtplib.SMTP(host, port, timeout=15) as smtp:
-                smtp.send_message(message)
-        except OSError as exc:
+        fallo = _smtp_deliver(message)
+        if fallo is not None:
             # Libera la reserva para que se pueda reintentar.
             with conn:
                 conn.execute(
                     "UPDATE drafts SET status = 'draft' WHERE draft_id = ? AND status = 'sending'",
                     (draft_id,),
                 )
-            return {"error": f"SMTP {host}:{port} no disponible: {exc}", "draft_id": draft_id}
+            return {"error": fallo, "draft_id": draft_id}
 
         sent_at = datetime.now(UTC).isoformat()
         with conn:
