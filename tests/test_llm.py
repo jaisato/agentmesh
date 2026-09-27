@@ -137,3 +137,12 @@ async def test_gemini_no_recibe_ni_api_base_ni_keep_alive(monkeypatch):
     assert "api_base" not in capturado
     assert "keep_alive" not in capturado
     assert capturado["api_key"] == "clave-gemini"
+
+
+def test_chat_model_real_envia_keep_alive_a_ollama():
+    """Con el ChatLiteLLM real: pasado como kwarg suelto, pydantic lo descartaba."""
+    pytest.importorskip("langchain_litellm")
+    ollama = chat_model(Settings(llm_model="ollama/qwen2.5:7b-instruct", llm_keep_alive="30m"))
+    assert ollama._default_params.get("keep_alive") == "30m"
+    gemini = chat_model(Settings(llm_model="gemini/gemini-2.5-flash", llm_keep_alive="30m"))
+    assert "keep_alive" not in gemini._default_params

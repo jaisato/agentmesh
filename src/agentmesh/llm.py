@@ -63,7 +63,10 @@ def chat_model(settings: Settings) -> Any:
 
     extra: dict[str, Any] = {}
     if settings.llm_model.startswith("ollama/") and settings.llm_keep_alive:
-        extra["keep_alive"] = settings.llm_keep_alive
+        # Por `model_kwargs`: ChatLiteLLM no declara `keep_alive` y pydantic
+        # descarta en silencio los kwargs desconocidos, así que los agentes
+        # (el grueso de las llamadas) nunca lo enviaban a Ollama.
+        extra["model_kwargs"] = {"keep_alive": settings.llm_keep_alive}
     if settings.agent_max_tokens:
         extra["max_tokens"] = settings.agent_max_tokens
     return ChatLiteLLM(
