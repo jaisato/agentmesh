@@ -135,6 +135,28 @@ async def test_approval_aprobada_inyecta_token_y_revalida(engine):
     assert calls[0]["subject"] == "editado"
 
 
+async def test_approval_con_ediciones_null_conserva_lo_mostrado(engine):
+    """Misma normalización que la firma: `null` = sin cambio, `draft_id` no editable."""
+    calls: list = []
+
+    def hook(tool, args):
+        return {"approved": True, "approval_token": "v2.1.abc",
+                "edits": {"subject": None, "body": "nuevo", "draft_id": "otro", "to": None}}
+
+    [wrapped] = engine.wrap_tools(
+        "comunicaciones", [_fake_tool("send_email", calls)], approval_hook=hook
+    )
+    result = await wrapped.ainvoke(
+        {"draft_id": "d1", "to": "equipo@example.com", "subject": "S", "body": "B"}
+    )
+    assert "ejecutada" in result
+    ejecutado = calls[0]
+    assert ejecutado["draft_id"] == "d1"
+    assert ejecutado["to"] == "equipo@example.com"
+    assert ejecutado["subject"] == "S"
+    assert ejecutado["body"] == "nuevo"
+
+
 async def test_approval_editada_a_destinatario_prohibido_deniega(engine):
     calls: list = []
 

@@ -108,7 +108,10 @@ def _verify_token(
         hashlib.sha256,
     ).hexdigest()
     if not hmac.compare_digest(expected, signature):
-        return False, "firma HMAC inválida"
+        return False, (
+            "firma HMAC inválida: el token no autoriza este borrador con estos "
+            "overrides de destinatario/asunto/cuerpo (o el secreto no coincide)"
+        )
     return True, "ok"
 
 

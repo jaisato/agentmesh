@@ -29,6 +29,7 @@ from urllib.parse import urlparse
 import yaml
 from pydantic import BaseModel, Field
 
+from agentmesh.approvals import apply_edits
 from agentmesh.guardrails.audit import AuditLog
 from agentmesh.guardrails.input_filter import wrap_external_content
 from agentmesh.guardrails.output_filter import redact
@@ -408,13 +409,13 @@ class PolicyEngine:
                         if handled is not None:
                             handled[approval_key] = cancelado
                         return cancelado
-                    # Lo que el humano VIO es lo que se ejecuta y lo que la app
-                    # firmó en el token: si se ejecutara solo con `draft_id`, el
-                    # digest del token (calculado sobre el mensaje mostrado) no
-                    # cuadraría y mcp-email rechazaría el envío.
-                    kwargs = dict(vista)
-                    edits = payload.get("edits") or {}
-                    kwargs.update({k: v for k, v in edits.items() if v is not None})
+                    # Lo que el humano VIO más sus ediciones es lo que se ejecuta
+                    # y lo que la app firmó en el token, normalizado por la MISMA
+                    # función (`agentmesh.approvals`): si se ejecutara solo con
+                    # `draft_id`, o si un `null` se interpretara distinto aquí y
+                    # en la firma, el digest no cuadraría y mcp-email rechazaría
+                    # el envío.
+                    kwargs = apply_edits(vista, payload.get("edits"))
                     # Revalidar tras las ediciones (p. ej. destinatario nuevo)
                     self.check_call(agent, tool.name, kwargs)
                     if payload.get("approval_token"):

@@ -156,6 +156,45 @@ def test_approve_emite_token_hmac_valido_y_reanuda():
     )
 
 
+def test_approve_con_ediciones_null_firma_lo_mostrado():
+    """`{"to": null}` significa «sin cambios»: se firma el destinatario mostrado
+    y no se propaga como edición (el policy engine también lo descarta)."""
+    graph = FakeGraph(snap=snapshot(interrupt=APPROVAL_INTERRUPT, next_nodes=("comunicaciones",)))
+    with make_client(graph) as client:
+        response = client.post(
+            "/sessions/t1/approve",
+            json={"approved": True,
+                  "edits": {"to": None, "subject": "Nuevo", "body": None, "draft_id": "otro"}},
+        )
+        assert response.status_code == 200
+
+    resume = graph.last_invoke_input.resume
+    assert resume["edits"] == {"subject": "Nuevo"}
+    assert resume["approved_args"] == {"to": "equipo@example.com", "subject": "Nuevo", "body": "B"}
+    assert verify_approval_token(
+        resume["approval_token"], "d-1", SECRET, message=resume["approved_args"]
+    )
+    # Y NO vale para el mensaje que firmaba la versión anterior (`to` a null).
+    assert not verify_approval_token(
+        resume["approval_token"], "d-1", SECRET,
+        message={"to": None, "subject": "Nuevo", "body": None},
+    )
+
+
+def test_approve_con_todas_las_ediciones_null_no_propaga_ediciones():
+    graph = FakeGraph(snap=snapshot(interrupt=APPROVAL_INTERRUPT, next_nodes=("comunicaciones",)))
+    with make_client(graph) as client:
+        assert client.post(
+            "/sessions/t1/approve", json={"approved": True, "edits": {"to": None}}
+        ).status_code == 200
+    resume = graph.last_invoke_input.resume
+    assert "edits" not in resume
+    assert verify_approval_token(
+        resume["approval_token"], "d-1", SECRET,
+        message={"to": "equipo@example.com", "subject": "S", "body": "B"},
+    )
+
+
 def test_approve_sin_interrupt_pendiente_409():
     with make_client(FakeGraph(snap=snapshot())) as client:
         assert client.post("/sessions/t1/approve", json={}).status_code == 409
