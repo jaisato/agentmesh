@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import hashlib
 import json
 import logging
 from collections.abc import Awaitable, Callable, Iterator
@@ -359,7 +360,10 @@ class PolicyEngine:
             # presupuesto. Las tools con aprobación quedan fuera: tienen su
             # propio control en `_handled_approvals`.
             cache = None if policy.requires_approval else _call_cache.get()
-            call_key = f"{tool.name}:{_preview(kwargs, 300)}"
+            # La vista de auditoría pierde PII y sufijos; no identifica una llamada.
+            arguments = json.dumps(kwargs, sort_keys=True, ensure_ascii=False)
+            digest = hashlib.sha256(arguments.encode("utf-8")).hexdigest()
+            call_key = f"{agent}:{tool.name}:{digest}"
             if cache is not None and call_key in cache:
                 # Devolver el dato cacheado sin más dejaba al modelo pedirlo
                 # una y otra vez (14 veces en una medición): no gastaba
