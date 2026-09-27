@@ -180,11 +180,25 @@ def clone_repo(url: str) -> dict[str, Any]:
 
 
 def delete_repo(path: str) -> dict[str, Any]:
-    """Borra un repo clonado (solo dentro del workdir)."""
+    """Borra un clon (solo un ``repo-*`` que cuelgue directamente del workdir).
+
+    ``_safe_repo_path`` da por válido el propio workdir (``is_relative_to``
+    es cierto para la raíz), así que ``delete_repo(workdir)`` borraba de
+    golpe TODOS los clones. Solo se admite lo que ``clone_repo`` crea: un
+    hijo directo del workdir con prefijo ``repo-``; ni la raíz, ni
+    subdirectorios de un clon, ni cualquier otra cosa que viva allí.
+    """
     try:
         root = _safe_repo_path(path)
     except ValueError as exc:
         return {"error": str(exc)}
+    if root.parent != _workdir() or not root.name.startswith("repo-"):
+        return {
+            "error": (
+                f"solo se pueden borrar clones 'repo-*' directamente bajo el workdir "
+                f"({_workdir()}), no {root}"
+            )
+        }
     if not root.is_dir():
         return {"error": f"no existe el directorio {root}"}
     shutil.rmtree(root, ignore_errors=True)
