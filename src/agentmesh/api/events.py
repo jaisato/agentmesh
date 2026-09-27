@@ -9,11 +9,20 @@ Eventos emitidos (campo ``event`` del SSE, con ``data`` JSON):
 - ``done``: turno terminado; incluye la respuesta final si la hay.
 - ``cancelled`` / ``error``: terminaciones anómalas.
 
-La capa 3 (redacción de PII) se aplicaba solo a la respuesta final del
-sintetizador, así que todo el turno viajaba en claro por el stream. Aquí se
-redactan ``token`` y ``tool_result``. El payload de ``interrupt`` NO se
-redacta a propósito: el humano necesita ver el destinatario real del email
-para poder aprobarlo con conocimiento de causa.
+La capa 3 (redacción de PII) se aplica a ``token``, ``tool_call`` y
+``tool_result``. Los tokens NO se redactan chunk a chunk: un email o un
+IBAN partido entre dos chunks («ana.perez@exam» + «ple.com») llegaba al
+cliente en claro porque ninguna mitad casa con el patrón. Se pasan por un
+``StreamingRedactor`` que retiene la cola justa para que ningún patrón
+pueda quedar partido (ver ``output_filter``: cotas de retención
+documentadas y verificadas por tests) y se vacía en cada frontera de
+segmento: cambio de nodo o de mensaje, cualquier actualización de estado
+(así los tokens salen antes que las tool calls de su nodo) y el final del
+turno.
+
+El payload de ``interrupt`` NO se redacta a propósito: el humano necesita
+ver el destinatario real del email para poder aprobarlo con conocimiento
+de causa.
 """
 
 from __future__ import annotations
@@ -22,7 +31,7 @@ import json
 from collections.abc import AsyncIterator
 from typing import Any
 
-from agentmesh.guardrails.output_filter import redact
+from agentmesh.guardrails.output_filter import StreamingRedactor, redact
 
 
 def sse_event(event: str, data: dict[str, Any]) -> dict[str, str]:
@@ -36,12 +45,65 @@ def _interrupt_payload(value: Any) -> dict[str, Any]:
     return {"value": str(value)}
 
 
+def redact_args(value: Any) -> Any:
+    """Redacta PII en los argumentos de una tool call (recursivo).
+
+    Los argumentos los propone el LLM a partir de datos externos y de la
+    conversación: un ``draft_email(to=..., body=...)`` lleva destinatario y
+    cuerpo en claro. Solo se tocan las cadenas; la estructura se conserva
+    para que la UI siga pintándola.
+    """
+    if isinstance(value, str):
+        return redact(value).text
+    if isinstance(value, dict):
+        return {key: redact_args(sub) for key, sub in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [redact_args(sub) for sub in value]
+    return value
+
+
+class _TokenStream:
+    """Tokens del LLM redactados en streaming, un segmento cada vez.
+
+    Un segmento es (nodo, id de mensaje): concatenar texto de dos mensajes
+    distintos en el mismo buffer podría crear matches ficticios entre
+    ambos, y el texto retenido de un nodo no debe salir con la etiqueta
+    del siguiente.
+    """
+
+    def __init__(self) -> None:
+        self._redactor = StreamingRedactor()
+        self._segment: tuple[str, Any] | None = None
+
+    def feed(self, content: str, node: str, message_id: Any) -> list[dict[str, str]]:
+        events: list[dict[str, str]] = []
+        key = (node, message_id)
+        if self._segment is not None and key != self._segment:
+            events.extend(self.flush())
+        self._segment = key
+        text = self._redactor.feed(content)
+        if text:
+            events.append(sse_event("token", {"content": text, "node": node}))
+        return events
+
+    def flush(self) -> list[dict[str, str]]:
+        if self._segment is None:
+            return []
+        node, _ = self._segment
+        self._segment = None
+        tail = self._redactor.flush()
+        if not tail:
+            return []
+        return [sse_event("token", {"content": tail, "node": node})]
+
+
 async def stream_graph_events(
     graph: Any, graph_input: Any, config: dict[str, Any]
 ) -> AsyncIterator[dict[str, str]]:
     """Ejecuta el grafo y va emitiendo eventos SSE tipados."""
     final_text = ""
     interrupted = False
+    tokens = _TokenStream()
     async for mode, payload in graph.astream(
         graph_input, config, stream_mode=["updates", "messages"]
     ):
@@ -49,14 +111,17 @@ async def stream_graph_events(
             chunk, metadata = payload
             content = getattr(chunk, "content", "")
             if isinstance(content, str) and content and type(chunk).__name__.startswith("AI"):
-                yield sse_event(
-                    "token",
-                    {"content": redact(content).text,
-                     "node": metadata.get("langgraph_node", "")},
-                )
+                for event in tokens.feed(
+                    content, metadata.get("langgraph_node", ""), getattr(chunk, "id", None)
+                ):
+                    yield event
             continue
 
-        # mode == "updates": {nodo: actualización de estado}
+        # mode == "updates": {nodo: actualización de estado}. Antes de nada,
+        # lo retenido del streaming: los tokens de un nodo deben llegar
+        # antes que sus tool calls y que el interrupt.
+        for event in tokens.flush():
+            yield event
         for node, update in payload.items():
             if node == "__interrupt__":
                 interrupted = True
@@ -72,7 +137,8 @@ async def stream_graph_events(
                     for call in getattr(message, "tool_calls", None) or []:
                         yield sse_event(
                             "tool_call",
-                            {"tool": call.get("name"), "args": call.get("args", {})},
+                            {"tool": call.get("name"),
+                             "args": redact_args(call.get("args", {}))},
                         )
                     if isinstance(message.content, str) and message.content:
                         final_text = message.content
@@ -85,4 +151,6 @@ async def stream_graph_events(
                         },
                     )
 
+    for event in tokens.flush():
+        yield event
     yield sse_event("done", {"final": final_text, "interrupted": interrupted})

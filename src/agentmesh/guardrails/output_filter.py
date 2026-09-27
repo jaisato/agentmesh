@@ -56,22 +56,60 @@ class RedactionResult:
     found: dict[str, int] = field(default_factory=dict)
 
 
+#: Un match aceptado: (inicio, fin, categoría, reemplazo).
+_Span = tuple[int, int, str, str]
+
+
+def _find_spans(text: str, skip: set[str], pos: int = 0) -> list[_Span]:
+    r"""Matches de todos los patrones sobre el texto ORIGINAL, sin solapes.
+
+    Los patrones van en orden de prioridad: un match que solape con otro
+    de un patrón anterior se descarta (el IBAN gana al teléfono que
+    «ve» dentro de sus dígitos). Es el mismo motor para ``redact`` y para
+    el streaming: así lo emitido en streaming coincide carácter a
+    carácter con la redacción del texto completo.
+
+    ``pos`` arranca la búsqueda en ese índice SIN perder el contexto
+    anterior: a diferencia de trocear el texto, ``finditer(text, pos)``
+    deja que ``\b`` y ``(?<!\d)`` vean el carácter previo.
+    """
+    spans: list[_Span] = []
+    for name, pattern, replacement in PII_PATTERNS:
+        if name in skip:
+            continue
+        for match in pattern.finditer(text, pos):
+            start, end = match.span()
+            if any(s < end and start < e for s, e, _, _ in spans):
+                continue
+            spans.append((start, end, name, replacement))
+    spans.sort()
+    return spans
+
+
+def _apply_spans(text: str, spans: list[_Span], offset: int = 0) -> tuple[str, dict[str, int]]:
+    """Sustituye los ``spans`` (índices relativos a ``text[offset:]``)."""
+    out: list[str] = []
+    found: dict[str, int] = {}
+    cursor = 0
+    for start, end, name, replacement in spans:
+        out.append(text[cursor:start - offset])
+        out.append(replacement)
+        found[name] = found.get(name, 0) + 1
+        cursor = end - offset
+    out.append(text[cursor:])
+    return "".join(out), found
+
+
 def redact(text: str, *, skip: set[str] | None = None) -> RedactionResult:
     """Redacta PII del texto. ``skip`` permite excluir categorías.
 
     Nota: el borrador de email que se muestra en la aprobación humana NO
     pasa por aquí (el humano debe ver el destinatario real); sí pasa la
-    respuesta final del sintetizador y los logs.
+    respuesta final del sintetizador, los eventos SSE y los logs.
     """
-    skip = skip or set()
-    found: dict[str, int] = {}
-    for name, pattern, replacement in PII_PATTERNS:
-        if name in skip:
-            continue
-        text, count = pattern.subn(replacement, text)
-        if count:
-            found[name] = count
-    return RedactionResult(text=text, found=found)
+    spans = _find_spans(text, skip or set())
+    redacted, found = _apply_spans(text, spans)
+    return RedactionResult(text=redacted, found=found)
 
 
 def moderate(text: str) -> bool:
@@ -82,3 +120,138 @@ def moderate(text: str) -> bool:
     que la tubería de salida ya tenga el punto de corte.
     """
     return True
+
+
+# ----------------------------------------------------------------------
+# Redacción en streaming
+# ----------------------------------------------------------------------
+#
+# ``redact`` sobre cada fragmento del stream no sirve: un email o un IBAN
+# partido entre dos chunks («ana.perez@exam» + «ple.com») llega al cliente
+# en claro, porque ninguna de las dos mitades casa con el patrón. La
+# solución es retener la cola del texto hasta saber que ningún patrón
+# puede cruzarla. Tres tipos de corte, del más barato al más caro:
+#
+# 1. **Frontera dura** (sin retención): un carácter que NINGÚN patrón puede
+#    contener (coma, paréntesis, «», ¿?, dos puntos…) o un espacio que no
+#    va tras un carácter de palabra ni un guion (". ", "\n\n", ": "). Nada
+#    puede cruzarlo, así que todo lo anterior se emite al instante.
+# 2. **Corte en espacio** (retención ``SOFT_HOLDBACK``): solo IBAN, DNI,
+#    NIE y teléfono admiten un espacio dentro, y su longitud máxima es de
+#    29 caracteres. Reteniendo 32 tras el corte, cualquier match que
+#    empiece antes del corte cabe entero en el buffer y se comprueba que
+#    ninguno lo cruza.
+# 3. **Corte forzado** (retención ``MAX_PII_LEN``): texto sin espacios ni
+#    puntuación (URL, base64). Se retiene la longitud máxima de un match
+#    (192, un email en los límites del RFC) y se evita cortar dentro de un
+#    match ya visible.
+#
+# En los tres casos los matches se deciden sobre el buffer, que conserva
+# el último carácter ya emitido como contexto (``\b`` y ``(?<!\d)`` miran
+# un carácter atrás) y al menos un carácter tras cada match (``\b`` y
+# ``(?!\d)`` miran uno adelante). Resultado: ``"".join(feeds) + flush()``
+# es EXACTAMENTE ``redact(texto_completo).text`` sea cual sea el troceado.
+#
+# Coste en latencia (lo que el cliente ve «por detrás» del modelo): en
+# prosa, entre 0 y ~SOFT_HOLDBACK + una palabra; en el peor caso (sin
+# espacios), ~MAX_PII_LEN + el chunk recibido. Ver ``MAX_PENDING_PROSE`` y
+# ``MAX_PENDING_WORST``, que los tests verifican.
+
+#: Longitud máxima de un match de cualquier patrón: un email con parte
+#: local de 64, dominio de 63, punto y TLD de 63 (límites de la regex).
+MAX_PII_LEN = 64 + 1 + 63 + 1 + 63
+
+#: Longitud máxima de un match que puede contener espacios (IBAN agrupado
+#: «ES91 2100 0418 4502 0005 1332», 29) más margen. El email no admite
+#: espacios, así que no cuenta aquí.
+SOFT_HOLDBACK = 32
+
+#: Cotas documentadas del texto retenido tras cada ``feed`` (las prueban
+#: los tests). Prosa: retención blanda + la palabra en curso + un match
+#: que no se quiso partir. Peor caso: sin espacios, el corte forzado deja
+#: MAX_PII_LEN y puede retroceder hasta un match entero más.
+MAX_PENDING_PROSE = SOFT_HOLDBACK + 2 * 32
+MAX_PENDING_WORST = 2 * MAX_PII_LEN
+
+# Carácter que ningún patrón puede contener (alfabeto conjunto de las
+# regex: \w, \s, punto, más, guion y arroba), o espacio que no va tras un
+# carácter de palabra ni un guion. Su final es siempre un corte limpio.
+_HARD_BOUNDARY = re.compile(r"[^\w\s.+@-]|(?<![\w-])\s")
+_WHITESPACE = re.compile(r"\s")
+
+
+class StreamingRedactor:
+    """Redacta PII sobre un stream de texto sin dejar pasar patrones partidos.
+
+    Uso: ``feed(chunk)`` devuelve el texto que ya es seguro emitir (puede
+    ser vacío); ``flush()`` al terminar el segmento devuelve el resto.
+    Una instancia por segmento de texto (nodo/mensaje): mezclar segmentos
+    distintos en el mismo buffer crearía matches ficticios entre ellos.
+    """
+
+    def __init__(self, *, skip: set[str] | None = None) -> None:
+        # ``_view`` = último carácter ya emitido (contexto) + texto retenido.
+        self._view = ""
+        self._offset = 0
+        self._skip = skip or set()
+        self.found: dict[str, int] = {}
+
+    @property
+    def pending(self) -> int:
+        """Caracteres retenidos a la espera de contexto."""
+        return len(self._view) - self._offset
+
+    def feed(self, chunk: str) -> str:
+        """Añade texto y devuelve la parte que ya se puede emitir redactada."""
+        if not chunk:
+            return ""
+        self._view += chunk
+        cut, spans = self._safe_cut()
+        return self._emit(cut, spans) if cut > self._offset else ""
+
+    def flush(self) -> str:
+        """Devuelve todo lo retenido, redactado, y termina el segmento."""
+        if self.pending == 0:
+            self._view, self._offset = "", 0
+            return ""
+        text = self._emit(len(self._view), _find_spans(self._view, self._skip, self._offset))
+        self._view, self._offset = "", 0
+        return text
+
+    def _emit(self, cut: int, spans: list[_Span]) -> str:
+        piece = self._view[self._offset:cut]
+        inside = [s for s in spans if s[0] >= self._offset and s[1] <= cut]
+        text, found = _apply_spans(piece, inside, offset=self._offset)
+        for name, count in found.items():
+            self.found[name] = self.found.get(name, 0) + count
+        self._view, self._offset = self._view[cut - 1:], 1
+        return text
+
+    def _safe_cut(self) -> tuple[int, list[_Span]]:
+        """Mayor índice tal que emitir ``view[offset:índice]`` es seguro."""
+        view, offset = self._view, self._offset
+        cut = offset
+        for match in _HARD_BOUNDARY.finditer(view, offset):
+            cut = match.end()
+
+        limit = len(view) - SOFT_HOLDBACK
+        if limit <= cut and cut == offset:
+            return cut, []
+        spans = _find_spans(view, self._skip, offset)
+        if limit <= cut:
+            return cut, spans
+        # Corte en espacio: el último que no parta un match visible.
+        for match in reversed(list(_WHITESPACE.finditer(view, cut, limit))):
+            candidate = match.end()
+            if not any(start < candidate < end for start, end, _, _ in spans):
+                return candidate, spans
+
+        # Corte forzado: fuera de cualquier match visible.
+        candidate = len(view) - MAX_PII_LEN
+        moved = True
+        while moved and candidate > cut:
+            moved = False
+            for start, end, _, _ in spans:
+                if start < candidate < end:
+                    candidate, moved = start, True
+        return max(cut, candidate), spans
