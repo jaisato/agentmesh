@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import fnmatch
+import hashlib
 import json
 import logging
 from collections.abc import Awaitable, Callable, Iterator
@@ -359,7 +360,7 @@ class PolicyEngine:
             # presupuesto. Las tools con aprobación quedan fuera: tienen su
             # propio control en `_handled_approvals`.
             cache = None if policy.requires_approval else _call_cache.get()
-            call_key = f"{tool.name}:{_preview(kwargs, 300)}"
+            call_key = _call_key(tool.name, kwargs)
             if cache is not None and call_key in cache:
                 # Devolver el dato cacheado sin más dejaba al modelo pedirlo
                 # una y otra vez (14 veces en una medición): no gastaba
@@ -380,7 +381,10 @@ class PolicyEngine:
             # consumo antes de esta comprobación, un agente que re-proponía
             # send_email agotaba igualmente las 12 llamadas del turno.
             handled = _handled_approvals.get()
-            approval_key = f"{tool.name}:{kwargs.get('draft_id') or _preview(kwargs, 200)}"
+            approval_key = (
+                f"{tool.name}:draft:{kwargs['draft_id']}" if kwargs.get("draft_id")
+                else _call_key(tool.name, kwargs)
+            )
             if policy.requires_approval and handled is not None and approval_key in handled:
                 return handled[approval_key]
 
@@ -481,6 +485,19 @@ class PolicyEngine:
         if self.audit is not None:
             self.audit.record(actor="graph", agent=agent, tool=tool,
                               decision=decision, detail=detail)
+
+
+def _call_key(tool: str, kwargs: dict[str, Any]) -> str:
+    """Identidad EXACTA de una llamada para las cachés del turno.
+
+    Se usaba ``_preview``, que redacta la PII y trunca: dos
+    ``draft_email`` a destinatarios distintos (ambos ``[EMAIL-REDACTADO]``)
+    o con cuerpos que solo difieren pasados los 300 caracteres compartían
+    clave, y la segunda devolvía el borrador de la primera sin ejecutarse.
+    Se hashea para no guardar argumentos en claro.
+    """
+    canonical = json.dumps(kwargs, sort_keys=True, ensure_ascii=False, default=str)
+    return f"{tool}:{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"
 
 
 # Claves cuyo valor jamás debe aterrizar en la auditoría: el approval_token
