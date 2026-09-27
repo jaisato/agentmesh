@@ -59,6 +59,13 @@ cruza ambas implementaciones para que no puedan divergir en silencio.
 - `MESSAGE_FIELDS` es ahora parte del contrato entre la app y `mcp-email`.
   Añadir un campo editable obliga a tocar los dos lados; el test cruzado lo
   detecta.
+- Las ediciones del humano se normalizan en UN solo sitio
+  (`agentmesh/approvals.py`) y lo usan tanto quien firma (`POST /approve`)
+  como quien ejecuta (el wrapper del policy engine). Cada lado lo hacía por
+  su cuenta y un `{"to": null}` se firmaba como «sin override» pero se
+  ejecutaba con el destinatario mostrado: el hash no cuadraba y el envío se
+  rechazaba sin explicación. `tests/test_approvals.py` hace la ida y vuelta
+  completa (firma → ejecución → verificación en `mcp-email`).
 
 ## Nota sobre `interrupt()` y las tools no idempotentes
 

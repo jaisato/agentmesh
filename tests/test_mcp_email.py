@@ -339,3 +339,137 @@ def test_un_mensaje_invalido_no_deja_el_borrador_bloqueado(server, smtp_guard):
     result = server.send_email(draft["draft_id"], approval_token=token)
     assert "mensaje inválido" in result["error"]
     assert server.list_drafts(status="draft")["total"] == 1
+
+
+# ----------------------------------------------------------------------
+# SMTP real: STARTTLS / SSL y autenticación opcionales (por defecto, MailHog)
+# ----------------------------------------------------------------------
+
+
+class _RegistroSMTP:
+    """Fábrica de clases SMTP falsas que anotan la secuencia de llamadas."""
+
+    def __init__(self, fallo_login: Exception | None = None):
+        self.llamadas: list[tuple] = []
+        self.fallo_login = fallo_login
+        registro = self
+
+        class FakeSMTP:
+            def __init__(self, host, port, timeout=None, **kwargs):
+                registro.llamadas.append(("connect", type(self).__name__, host, port,
+                                          sorted(kwargs)))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                registro.llamadas.append(("quit",))
+                return False
+
+            def starttls(self, context=None):
+                registro.llamadas.append(("starttls", context is not None))
+
+            def login(self, user, password):
+                registro.llamadas.append(("login", user, password))
+                if registro.fallo_login:
+                    raise registro.fallo_login
+
+            def send_message(self, message):
+                registro.llamadas.append(("send", message["To"]))
+
+        class FakeSMTP_SSL(FakeSMTP):
+            pass
+
+        self.SMTP = FakeSMTP
+        self.SMTP_SSL = FakeSMTP_SSL
+
+    def instalar(self, monkeypatch):
+        monkeypatch.setattr(smtplib, "SMTP", self.SMTP)
+        monkeypatch.setattr(smtplib, "SMTP_SSL", self.SMTP_SSL)
+
+
+def _enviar_aprobado(server):
+    draft = server.draft_email("equipo@example.com", "Asunto", "Cuerpo")
+    token = issue_approval_token(draft["draft_id"], SECRET)
+    return server.send_email(draft["draft_id"], approval_token=token)
+
+
+def _tipos(registro):
+    return [c[0] for c in registro.llamadas]
+
+
+def test_por_defecto_mailhog_sin_tls_ni_login(server, monkeypatch):
+    registro = _RegistroSMTP()
+    registro.instalar(monkeypatch)
+    assert _enviar_aprobado(server)["status"] == "sent"
+    assert _tipos(registro) == ["connect", "send", "quit"]
+    assert registro.llamadas[0][1] == "FakeSMTP"
+
+
+def test_starttls_y_login_desde_el_entorno(server, monkeypatch):
+    monkeypatch.setenv("AM_SMTP_TLS", "starttls")
+    monkeypatch.setenv("AM_SMTP_PORT", "587")
+    monkeypatch.setenv("AM_SMTP_USER", "bot@example.com")
+    monkeypatch.setenv("AM_SMTP_PASSWORD", "s3cr3t")
+    registro = _RegistroSMTP()
+    registro.instalar(monkeypatch)
+    assert _enviar_aprobado(server)["status"] == "sent"
+    # TLS ANTES de las credenciales, y las credenciales antes del envío.
+    assert _tipos(registro) == ["connect", "starttls", "login", "send", "quit"]
+    assert registro.llamadas[0][3] == 587
+    assert registro.llamadas[1] == ("starttls", True)
+    assert registro.llamadas[2] == ("login", "bot@example.com", "s3cr3t")
+
+
+@pytest.mark.parametrize("valor", ["1", "true", "yes", "on"])
+def test_am_smtp_tls_acepta_los_valores_booleanos(server, monkeypatch, valor):
+    monkeypatch.setenv("AM_SMTP_TLS", valor)
+    registro = _RegistroSMTP()
+    registro.instalar(monkeypatch)
+    assert _enviar_aprobado(server)["status"] == "sent"
+    assert "starttls" in _tipos(registro)
+
+
+def test_tls_implicito_usa_smtp_ssl(server, monkeypatch):
+    monkeypatch.setenv("AM_SMTP_TLS", "ssl")
+    monkeypatch.setenv("AM_SMTP_USER", "bot@example.com")
+    monkeypatch.setenv("AM_SMTP_PASSWORD", "s3cr3t")
+    registro = _RegistroSMTP()
+    registro.instalar(monkeypatch)
+    assert _enviar_aprobado(server)["status"] == "sent"
+    assert _tipos(registro) == ["connect", "login", "send", "quit"]
+    assert registro.llamadas[0][1] == "FakeSMTP_SSL"
+    assert registro.llamadas[0][4] == ["context"]
+
+
+def test_credenciales_sin_tls_no_salen_en_claro(server, smtp_guard, monkeypatch):
+    """Con usuario y sin TLS no se conecta siquiera: el guard explotaría."""
+    monkeypatch.setenv("AM_SMTP_USER", "bot@example.com")
+    monkeypatch.setenv("AM_SMTP_PASSWORD", "s3cr3t")
+    result = _enviar_aprobado(server)
+    assert "credenciales en claro" in result["error"]
+    assert "s3cr3t" not in str(result)
+    # El borrador vuelve a 'draft' y se puede reintentar tras arreglar la config.
+    assert server.list_drafts("draft")["total"] == 1
+
+
+def test_valor_desconocido_de_am_smtp_tls_se_rechaza(server, smtp_guard, monkeypatch):
+    monkeypatch.setenv("AM_SMTP_TLS", "quizas")
+    result = _enviar_aprobado(server)
+    assert "AM_SMTP_TLS" in result["error"]
+    assert server.list_drafts("draft")["total"] == 1
+
+
+def test_fallo_de_autenticacion_libera_el_borrador_sin_filtrar_la_clave(server, monkeypatch):
+    monkeypatch.setenv("AM_SMTP_TLS", "starttls")
+    monkeypatch.setenv("AM_SMTP_USER", "bot@example.com")
+    monkeypatch.setenv("AM_SMTP_PASSWORD", "s3cr3t")
+    registro = _RegistroSMTP(
+        fallo_login=smtplib.SMTPAuthenticationError(535, b"5.7.8 Authentication failed")
+    )
+    registro.instalar(monkeypatch)
+    result = _enviar_aprobado(server)
+    assert "no disponible" in result["error"] and "Authentication failed" in result["error"]
+    assert "s3cr3t" not in str(result)
+    assert "send" not in _tipos(registro)
+    assert server.list_drafts("draft")["total"] == 1

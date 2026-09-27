@@ -166,6 +166,9 @@ completa en [.env.example](.env.example). Las más relevantes:
 | `AM_BIND_ADDRESS` | `127.0.0.1` | IP del host donde compose publica los puertos (API, UI, MailHog, Postgres, Ollama). La UI no autentica: para acceso remoto, túnel SSH o proxy con autenticación, no `0.0.0.0` |
 | `POSTGRES_PASSWORD` | — (obligatoria con `--profile postgres`) | Contraseña del Postgres del compose; sin ella la imagen no inicializa la base |
 | `AM_MCP_*_URL` | `http://localhost:810X/mcp` | Endpoints de los 4 servidores MCP |
+| `AM_SMTP_HOST` / `AM_SMTP_PORT` | `localhost` / `1025` | SMTP de mcp-email (MailHog en dev; en `compose.prod.yaml` se leen del `.env`) |
+| `AM_SMTP_TLS` | `0` | `starttls` (puerto 587) o `ssl` (465) para un SMTP real; `0` para MailHog |
+| `AM_SMTP_USER` / `AM_SMTP_PASSWORD` | vacío | Credenciales SMTP; solo se envían tras negociar TLS (con usuario y sin `AM_SMTP_TLS` el envío se rechaza) |
 | `AEMET_API_KEY` | vacío | Opcional; sin ella `get_aemet_warnings` lo explica |
 
 La política de permisos (tools por agente, allowlist de destinatarios y hosts,
@@ -248,8 +251,10 @@ docker compose -f compose.yaml -f compose.prod.yaml up -d
   `AM_IMAGE_REGISTRY` a tu `ghcr.io/<usuario>`.
 - LLM por API (`AM_LLM_MODEL=groq/...`) vía LiteLLM: misma plataforma, cero
   cambios de código.
-- MailHog se sustituye por el SMTP real (allowlist de destinatarios en
-  `policies.yaml` como red de seguridad).
+- MailHog se sustituye por el SMTP real: `AM_SMTP_HOST`, `AM_SMTP_PORT`,
+  `AM_SMTP_TLS=starttls` (o `ssl`) y `AM_SMTP_USER`/`AM_SMTP_PASSWORD` en el
+  `.env` del VPS; `compose.prod.yaml` se los pasa a mcp-email (la allowlist
+  de destinatarios en `policies.yaml` sigue como red de seguridad).
 - **Obligatorio**: define `AM_API_TOKEN`. Sin él, quien alcance el puerto
   puede leer cualquier sesión y aprobar sus envíos de email.
 - Los puertos solo escuchan en `127.0.0.1` (`AM_BIND_ADDRESS`): pon

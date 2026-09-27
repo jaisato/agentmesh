@@ -32,3 +32,15 @@ def test_analisis_basico_detecta_todo_y_secreto(tmp_path, monkeypatch):
     rules = {f["rule"] for f in result["findings"]}
     assert "todo-pendiente" in rules
     assert any(r.startswith("posible-secreto") for r in rules)
+
+
+def test_delete_repo_solo_clones_repo_bajo_el_workdir(tmp_path, monkeypatch):
+    """`delete_repo(workdir)` no debe borrar todos los clones de golpe."""
+    server = _load_server(tmp_path, monkeypatch)
+    clon = tmp_path / "repo-ok"
+    clon.mkdir()
+    assert "error" in server.delete_repo(str(tmp_path))
+    assert "error" in server.delete_repo(str(tmp_path / "otra-cosa"))
+    assert clon.is_dir()
+    assert "borrado" in server.delete_repo(str(clon))
+    assert not clon.exists()

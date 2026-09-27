@@ -28,3 +28,25 @@ def test_path_traversal_denegado(tmp_path, monkeypatch):
     server = _load_server()
     result = server.extract_text("../fuera.txt")
     assert "error" in result
+
+
+def test_convert_document_invoca_pandoc_con_sandbox(tmp_path, monkeypatch):
+    """Pandoc corre siempre con `--sandbox`: el documento es contenido hostil."""
+    import subprocess
+
+    monkeypatch.setenv("AM_DOCS_WORKDIR", str(tmp_path))
+    server = _load_server()
+    (tmp_path / "informe.md").write_text("![](/etc/passwd)", encoding="utf-8")
+    comandos = []
+
+    def fake_run(cmd, **kwargs):
+        comandos.append(cmd)
+        out = cmd[cmd.index("-o") + 1]
+        with open(out, "w", encoding="utf-8") as fh:
+            fh.write("convertido")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(server.shutil, "which", lambda name: "/usr/bin/pandoc")
+    monkeypatch.setattr(server.subprocess, "run", fake_run)
+    assert "error" not in server.convert_document("informe.md", "docx")
+    assert comandos and "--sandbox" in comandos[0]

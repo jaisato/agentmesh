@@ -122,3 +122,28 @@ def test_timeout_de_un_analizador_no_se_confunde_con_escaneo_limpio(tmp_path, mo
     result = server.run_static_analysis(str(repo))
     assert result["analisis_completo"] is False
     assert any("tiempo" in f["motivo"] for f in result["tools_fallidas"])
+
+
+def test_delete_repo_no_borra_el_workdir_ni_nada_que_no_sea_un_clon(tmp_path, monkeypatch):
+    """`is_relative_to` acepta la propia raíz: `delete_repo(workdir)` borraba
+    todos los clones de golpe."""
+    server = _server(tmp_path, monkeypatch)
+    clon = tmp_path / "repo-vivo"
+    (clon / "sub").mkdir(parents=True)
+    (clon / "sub" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    otro = tmp_path / "datos-ajenos"
+    otro.mkdir()
+
+    for objetivo in (tmp_path, tmp_path / ".", clon / "sub", otro, tmp_path / "repo-vivo" / ".."):
+        result = server.delete_repo(str(objetivo))
+        assert "error" in result, objetivo
+        assert "repo-" in result["error"], result
+    assert tmp_path.is_dir() and clon.is_dir() and otro.is_dir()
+    assert (clon / "sub" / "a.py").exists()
+
+    # Un clon legítimo sigue pudiéndose borrar, también por ruta relativa
+    # con un `..` que resuelva a él.
+    assert "borrado" in server.delete_repo(str(otro / ".." / "repo-vivo"))
+    assert not clon.exists()
+    # Y uno inexistente con el nombre correcto se informa, no se inventa.
+    assert "no existe" in server.delete_repo(str(tmp_path / "repo-fantasma"))["error"]

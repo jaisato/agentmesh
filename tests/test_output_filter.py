@@ -56,3 +56,165 @@ def test_redact_no_es_cuadratico():
     redact(adversarial)
     transcurrido = time.perf_counter() - inicio
     assert transcurrido < 1.0, f"redact tardó {transcurrido:.2f}s con 80 KB"
+
+
+# ----------------------------------------------------------------------
+# Redacción en streaming
+# ----------------------------------------------------------------------
+
+import random  # noqa: E402
+
+from agentmesh.guardrails.output_filter import (  # noqa: E402
+    MAX_PENDING_PROSE,
+    MAX_PENDING_WORST,
+    MAX_PII_LEN,
+    SOFT_HOLDBACK,
+    StreamingRedactor,
+)
+
+#: Un ejemplar de cada categoría, con las variantes que admiten espacios.
+PII_EJEMPLOS = {
+    "email": "ana.perez@example.com",
+    "iban": "ES9121000418450200051332",
+    "iban_agrupado": "ES91 2100 0418 4502 0005 1332",
+    "dni": "12345678Z",
+    "dni_espaciado": "12345678 - Z",
+    "nie": "X1234567L",
+    "telefono": "612 345 678",
+    "telefono_prefijo": "+34 612 345 678",
+}
+
+FRASES = [
+    "Escribe a {pii} o llama mañana.",
+    "Datos: {pii}",
+    "{pii} es el dato que pediste y no hay más que decir al respecto",
+    "sin puntuacion ninguna el dato {pii} va en medio de una frase larga que sigue",
+    "Línea 1\n{pii}\nLínea 3",
+]
+
+
+def _stream(text: str, cortes: list[int]) -> tuple[str, int]:
+    """Trocea ``text`` por los índices dados y devuelve (salida, retención máx)."""
+    redactor = StreamingRedactor()
+    salida: list[str] = []
+    retenido = 0
+    anterior = 0
+    for corte in [*cortes, len(text)]:
+        salida.append(redactor.feed(text[anterior:corte]))
+        retenido = max(retenido, redactor.pending)
+        anterior = corte
+    salida.append(redactor.flush())
+    assert redactor.pending == 0
+    return "".join(salida), retenido
+
+
+def _textos() -> list[tuple[str, str]]:
+    return [(frase.format(pii=pii), pii) for pii in PII_EJEMPLOS.values() for frase in FRASES]
+
+
+def test_streaming_partido_en_cada_frontera_nunca_emite_pii_en_claro():
+    """Regresión: `redact` por chunk dejaba pasar «ana.perez@exam» + «ple.com».
+
+    Para cada categoría y cada posición posible del corte, lo emitido no
+    contiene el dato y coincide EXACTAMENTE con la redacción del texto
+    completo.
+    """
+    for texto, pii in _textos():
+        esperado = redact(texto).text
+        assert pii not in esperado
+        for i in range(len(texto) + 1):
+            salida, _ = _stream(texto, [i])
+            assert pii not in salida, f"{pii!r} en claro con corte en {i}: {salida!r}"
+            assert salida == esperado, f"corte en {i} de {texto!r}"
+
+
+def test_streaming_con_chunks_de_tamano_token_y_cortes_aleatorios():
+    """Troceados realistas (1–7 caracteres) y aleatorios: misma garantía."""
+    rng = random.Random(20260927)
+    for texto, pii in _textos():
+        esperado = redact(texto).text
+        for tamano in (1, 2, 3, 4, 7):
+            salida, _ = _stream(texto, list(range(tamano, len(texto), tamano)))
+            assert salida == esperado, f"chunks de {tamano} en {texto!r}"
+        for _ in range(50):
+            k = rng.randint(1, min(8, len(texto)))
+            cortes = sorted(rng.sample(range(1, len(texto)), k))
+            salida, _ = _stream(texto, cortes)
+            assert pii not in salida and salida == esperado, f"cortes {cortes} en {texto!r}"
+
+
+def test_streaming_texto_normal_sale_intacto_y_en_orden():
+    texto = "Mañana lloverá en Valencia y el PVPC medio será de 85 EUR/MWh."
+    salida, _ = _stream(texto, list(range(3, len(texto), 3)))
+    assert salida == texto
+
+
+def test_streaming_flush_termina_el_segmento():
+    redactor = StreamingRedactor()
+    # Un espacio tras palabra no es frontera dura y aún no hay retención
+    # suficiente para un corte blando: no sale nada.
+    assert redactor.feed("Escribe a ana@example.com") == ""
+    assert redactor.pending == len("Escribe a ana@example.com")
+    assert redactor.flush() == "Escribe a [EMAIL-REDACTADO]"
+    assert redactor.found == {"email": 1}
+    # Tras el flush no queda contexto: un segmento nuevo empieza de cero y
+    # «ana.perez@exam» + «ple.com» en segmentos distintos no forma un email.
+    assert redactor.pending == 0
+    assert redactor.feed("ana.perez@exam") == ""
+    assert redactor.flush() == "ana.perez@exam"
+    assert redactor.feed("ple.com, ") == "ple.com, "
+    assert redactor.found == {"email": 1}
+
+
+def test_streaming_frontera_dura_no_retiene_nada():
+    """Tras una coma o un ". " no puede haber patrón partido: sale al instante."""
+    redactor = StreamingRedactor()
+    assert redactor.feed("Hola, ") == "Hola, "
+    assert redactor.feed("el DNI 12345678Z. ") == "el DNI [DNI-REDACTADO]. "
+    assert redactor.pending == 0
+
+
+def test_streaming_cotas_de_retencion_en_prosa():
+    """Latencia acotada: en prosa el cliente va como mucho MAX_PENDING_PROSE atrás."""
+    prosa = " ".join(
+        f"palabra{i} {pii}" for i, pii in enumerate(list(PII_EJEMPLOS.values()) * 4)
+    )
+    for tamano in (1, 4, 16):
+        _, retenido = _stream(prosa, list(range(tamano, len(prosa), tamano)))
+        assert retenido <= MAX_PENDING_PROSE + tamano, (tamano, retenido)
+
+
+def test_streaming_cota_de_retencion_sin_espacios():
+    """Peor caso (base64, URLs, emails encadenados): acotado por MAX_PENDING_WORST."""
+    casos = [
+        "QUJD" * 300 + "ana.perez@example.com" + "ZZZZ" * 100,
+        "a.a.a.a.a.a@dom.com" * 40,
+        "https://example.com/" + "x" * 1000,
+    ]
+    for texto in casos:
+        esperado = redact(texto).text
+        for tamano in (1, 4, 16):
+            salida, retenido = _stream(texto, list(range(tamano, len(texto), tamano)))
+            assert salida == esperado
+            assert retenido <= MAX_PENDING_WORST + tamano, (tamano, retenido)
+
+
+def test_constantes_de_retencion_cubren_los_patrones():
+    """Si alguien amplía una regex, este test le obliga a revisar las cotas."""
+    # Email en los límites de la regex: 64 de parte local, 63 de dominio, 63 de TLD.
+    email_maximo = "a" * 64 + "@" + "b" * 63 + "." + "c" * 63
+    assert len(email_maximo) == MAX_PII_LEN
+    assert redact(f"x {email_maximo} y").text == "x [EMAIL-REDACTADO] y"
+    # Los patrones que admiten espacios caben, con margen, en SOFT_HOLDBACK.
+    con_espacios = ["ES91 2100 0418 4502 0005 1332", "12345678 - Z", "X - 1234567 - L",
+                    "+34 612 345 678"]
+    for dato in con_espacios:
+        assert redact(f"x {dato} y").found, dato
+        assert len(dato) < SOFT_HOLDBACK, dato
+    assert MAX_PENDING_PROSE < MAX_PENDING_WORST
+
+
+def test_streaming_respeta_skip():
+    redactor = StreamingRedactor(skip={"email"})
+    salida = redactor.feed("ana@example.com y 12345678Z, ") + redactor.flush()
+    assert salida == "ana@example.com y [DNI-REDACTADO], "

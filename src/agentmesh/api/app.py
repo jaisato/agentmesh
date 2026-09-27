@@ -39,7 +39,8 @@ from agentmesh.api.schemas import (
     SessionHistory,
     SessionSummary,
 )
-from agentmesh.api.tokens import MESSAGE_FIELDS, issue_approval_token
+from agentmesh.api.tokens import issue_approval_token
+from agentmesh.approvals import approved_message, normalize_edits
 from agentmesh.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
@@ -308,20 +309,19 @@ def create_app(
         if payload.approved:
             args = interrupt_payload.get("args") or {}
             draft_id = str(args.get("draft_id", ""))
-            edits = payload.edits or {}
             # El token firma EXACTAMENTE el mensaje que el humano aprobó:
-            # lo que vio en el interrupt más sus ediciones. mcp-email
-            # recalcula el hash sobre lo que va a enviar y rechaza si difiere.
-            aprobado = {
-                field: edits.get(field, args.get(field))
-                for field in MESSAGE_FIELDS
-            }
+            # lo que vio en el interrupt más sus ediciones, normalizadas con
+            # la MISMA función que usa el policy engine para ejecutar
+            # (`agentmesh.approvals`). mcp-email recalcula el hash sobre lo
+            # que va a enviar y rechaza si difiere.
+            edits = normalize_edits(payload.edits)
+            aprobado = approved_message(args, edits)
             resume["approval_token"] = issue_approval_token(
                 draft_id, settings.approval_secret, message=aprobado
             )
             resume["approved_args"] = aprobado
-            if payload.edits:
-                resume["edits"] = payload.edits
+            if edits:
+                resume["edits"] = edits
 
         from langgraph.types import Command  # lazy
 
