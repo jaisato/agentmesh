@@ -127,7 +127,9 @@ def create_app(
         cabecera = request.headers.get("authorization", "")
         prefijo = "bearer "
         recibido = cabecera[len(prefijo):] if cabecera.lower().startswith(prefijo) else ""
-        if not secrets.compare_digest(recibido, esperado):
+        # En bytes: con `str`, compare_digest lanza TypeError ante cualquier
+        # carácter no ASCII de la cabecera y la petición acababa en un 500.
+        if not secrets.compare_digest(recibido.encode(), esperado.encode()):
             raise HTTPException(401, "falta o no es válido el token de la API")
 
     def _graph(request: Request) -> Any:
