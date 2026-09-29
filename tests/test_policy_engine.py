@@ -685,42 +685,30 @@ async def test_denied_helper_cannot_enrich_approval(engine, denial):
     assert invoked == []
 
 
-async def test_la_cache_del_turno_distingue_argumentos_redactados_o_largos(engine):
-    """La clave de la caché era la vista REDACTADA y truncada de los argumentos.
+@pytest.mark.parametrize("first,second", [
+    ({"to": "uno@example.com", "body": "hola"},
+     {"to": "dos@example.com", "body": "hola"}),
+    ({"to": "uno@example.com", "body": "x" * 400 + "primero"},
+     {"to": "uno@example.com", "body": "x" * 400 + "segundo"}),
+])
+async def test_cache_preserves_complete_argument_identity(engine, first, second):
+    from agentmesh.guardrails.policy_engine import reset_call_cache, set_call_cache
 
-    Dos borradores a destinatarios distintos (ambos se redactan igual) o con
-    cuerpos que solo difieren tras 300 caracteres devolvían el primer
-    borrador sin ejecutar la segunda llamada.
-    """
-    from agentmesh.guardrails.policy_engine import (
-        ToolCallBudget,
-        reset_call_cache,
-        reset_current_budget,
-        set_call_cache,
-        set_current_budget,
-    )
+    calls = []
 
-    recibidos: list[tuple[str, str]] = []
-
-    async def draft_email(to: str, subject: str, body: str) -> str:
-        recibidos.append((to, body))
-        return f'{{"draft_id": "d{len(recibidos)}"}}'
+    async def draft(to: str, body: str) -> str:
+        calls.append((to, body))
+        return f"draft-{len(calls)}"
 
     tool = StructuredTool.from_function(
-        coroutine=draft_email, name="draft_email", description="borrador"
+        coroutine=draft, name="draft_email", description="draft test"
     )
     [wrapped] = engine.wrap_tools("comunicaciones", [tool])
-    tb = set_current_budget(ToolCallBudget(max_calls=12))
-    tc = set_call_cache({})
-    largo = "x" * 400
+    token = set_call_cache({})
     try:
-        await wrapped.ainvoke({"to": "ana@example.com", "subject": "s", "body": "hola"})
-        otro = await wrapped.ainvoke({"to": "luis@example.com", "subject": "s", "body": "hola"})
-        await wrapped.ainvoke({"to": "ana@example.com", "subject": "s", "body": largo + "A"})
-        await wrapped.ainvoke({"to": "ana@example.com", "subject": "s", "body": largo + "B"})
+        assert await wrapped.ainvoke(first) == "draft-1"
+        assert await wrapped.ainvoke(second) == "draft-2"
+        assert await wrapped.ainvoke(first) == "draft-1"
     finally:
-        reset_current_budget(tb)
-        reset_call_cache(tc)
-
-    assert len(recibidos) == 4, f"llamadas distintas servidas desde caché: {recibidos}"
-    assert "d2" in otro
+        reset_call_cache(token)
+    assert calls == [(first["to"], first["body"]), (second["to"], second["body"])]
