@@ -361,8 +361,7 @@ class PolicyEngine:
             # propio control en `_handled_approvals`.
             cache = None if policy.requires_approval else _call_cache.get()
             # La vista de auditoría pierde PII y sufijos; no identifica una llamada.
-            arguments = json.dumps(kwargs, sort_keys=True, ensure_ascii=False)
-            digest = hashlib.sha256(arguments.encode("utf-8")).hexdigest()
+            digest = _arguments_digest(kwargs)
             call_key = f"{agent}:{tool.name}:{digest}"
             if cache is not None and call_key in cache:
                 # Devolver el dato cacheado sin más dejaba al modelo pedirlo
@@ -384,7 +383,10 @@ class PolicyEngine:
             # consumo antes de esta comprobación, un agente que re-proponía
             # send_email agotaba igualmente las 12 llamadas del turno.
             handled = _handled_approvals.get()
-            approval_key = f"{tool.name}:{kwargs.get('draft_id') or _preview(kwargs, 200)}"
+            approval_key = (
+                f"{tool.name}:draft:{kwargs['draft_id']}" if kwargs.get("draft_id")
+                else f"{tool.name}:{_arguments_digest(kwargs)}"
+            )
             if policy.requires_approval and handled is not None and approval_key in handled:
                 return handled[approval_key]
 
@@ -485,6 +487,20 @@ class PolicyEngine:
         if self.audit is not None:
             self.audit.record(actor="graph", agent=agent, tool=tool,
                               decision=decision, detail=detail)
+
+
+def _arguments_digest(kwargs: dict[str, Any]) -> str:
+    """Identidad EXACTA de los argumentos de una llamada para las cachés del turno.
+
+    Se usaba ``_preview``, que redacta la PII y trunca: dos
+    ``draft_email`` a destinatarios distintos (ambos ``[EMAIL-REDACTADO]``)
+    o con cuerpos que solo difieren pasados los 300 caracteres compartían
+    clave, y la segunda devolvía el borrador de la primera sin ejecutarse.
+    Se hashea para no guardar argumentos en claro; ``default=str`` evita que
+    un valor no serializable (p. ej. ``datetime``) tumbe la llamada.
+    """
+    canonical = json.dumps(kwargs, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 # Claves cuyo valor jamás debe aterrizar en la auditoría: el approval_token

@@ -272,6 +272,9 @@ def test_token_opcional_de_la_api():
         cabeceras = {"Authorization": "Bearer token-secreto"}
         assert client.get("/sessions", headers=cabeceras).status_code == 200
         assert client.get("/sessions", headers={"Authorization": "Bearer otro"}).status_code == 401
+        # Un carácter no ASCII hacía que compare_digest lanzara TypeError (500).
+        no_ascii = {"Authorization": "Bearer tökén".encode("latin-1")}
+        assert client.get("/sessions", headers=no_ascii).status_code == 401
 
 
 def test_sin_token_configurado_no_hay_friccion():
