@@ -258,11 +258,27 @@ docker compose -f compose.yaml -f compose.prod.yaml up -d
 - **Obligatorio**: define `AM_API_TOKEN`. Sin él, quien alcance el puerto
   puede leer cualquier sesión y aprobar sus envíos de email.
 - Los puertos solo escuchan en `127.0.0.1` (`AM_BIND_ADDRESS`): pon
-  Traefik/Caddy con TLS delante, apuntando a `127.0.0.1:8030`, y haz que
-  `VPS_HEALTH_URL` pase por él. La UI no autentica a sus usuarios y usa
-  `AM_API_TOKEN` en su nombre: publícala solo tras un proxy con
-  autenticación o úsala por túnel SSH (`ssh -L 8501:127.0.0.1:8501 <vps>`).
-- El workflow `deploy-vps.yml` hace SSH + `compose pull/up` + smoke test.
+  Traefik/Caddy con TLS delante, apuntando a `127.0.0.1:8030`. La UI no
+  autentica a sus usuarios y usa `AM_API_TOKEN` en su nombre: publícala solo
+  tras un proxy con autenticación o úsala por túnel SSH
+  (`ssh -L 8501:127.0.0.1:8501 <vps>`).
+- Los secretos de la plataforma (`AM_APPROVAL_SECRET`, `AM_AUDIT_SECRET`,
+  `AM_API_TOKEN`, SMTP) viven en el `.env` de `/opt/agentmesh` del VPS; el
+  despliegue ya no los inyecta desde GitHub.
+- El workflow `deploy-vps.yml` se dispara al terminar `docker.yml` (o a mano,
+  eligiendo etiqueta) y delega en el reutilizable `deploy-vps` de
+  [`jaisato/.github`](https://github.com/jaisato/.github): ssh nativo con la
+  huella del servidor fijada (`DEPLOY_HOST_KEY`), `docker compose -f
+  compose.yaml -f compose.prod.yaml pull && up -d` en `/opt/agentmesh` con
+  `AM_IMAGE_TAG=<versión>`, `curl http://localhost:8030/health` con reintentos
+  **desde el propio VPS** (no hace falta exponer el puerto) y, si no responde,
+  vuelta a la etiqueta anterior. Se despliega la versión exacta que publicó
+  `docker.yml` (`0.2.0`), no `latest`, para que ese rollback devuelva las
+  cinco imágenes a la vez. El smoke test solo exige un 2xx: `/health` responde
+  200 también en `status: degraded` (agentes sin tools), así que conviene
+  mirarlo tras el primer despliegue. El job corre en el environment
+  `production` de GitHub (se crea solo en el primer run): ahí se pueden exigir
+  revisores o guardar los secretos `DEPLOY_*` por entorno.
 
 **Hugging Face Space** (demo pública acotada): la carpeta [space/](space/)
 contiene una demo Streamlit en **modo borrador** — enrutado y aprobación
@@ -273,12 +289,13 @@ Secrets de GitHub Actions necesarios:
 
 | Secret | Workflow | Uso |
 |---|---|---|
-| `GHCR_TOKEN` (o `GITHUB_TOKEN`) | docker.yml | Push de imágenes a GHCR |
-| `VPS_HOST` / `VPS_USER` / `VPS_SSH_KEY` | deploy-vps.yml | Despliegue SSH |
-| `VPS_HEALTH_URL` | deploy-vps.yml | Smoke test tras desplegar |
+| `GITHUB_TOKEN` (automático) | docker.yml | Push de imágenes a GHCR (`packages: write`) |
+| `DEPLOY_HOST` / `DEPLOY_USER` / `DEPLOY_SSH_KEY` | deploy-vps.yml | Host, usuario y clave privada OpenSSH (sin passphrase) del VPS |
+| `DEPLOY_HOST_KEY` | deploy-vps.yml | Huella del servidor: salida de `ssh-keyscan -t ed25519 <host>`. Obligatoria: no hay `ssh-keyscan` de respaldo |
 | `HF_TOKEN` | deploy-hf.yml | Publicar el Space (cuenta `Jaisato`) |
-| `AM_APPROVAL_SECRET` | deploy-vps.yml | Secreto HMAC de producción |
-| `AM_API_TOKEN` | deploy-vps.yml | Bearer de la API en producción |
+
+`AM_APPROVAL_SECRET`, `AM_AUDIT_SECRET` y `AM_API_TOKEN` ya no son secrets de
+GitHub: van en el `.env` del VPS (ver arriba).
 
 Variables de GitHub Actions (no secretas):
 
@@ -288,13 +305,20 @@ Variables de GitHub Actions (no secretas):
 
 ## CI/CD
 
+`ci.yml` y `deploy-vps.yml` delegan en los workflows reutilizables de
+[`jaisato/.github`](https://github.com/jaisato/.github) (`python-ci` y
+`deploy-vps`): aquí solo quedan las entradas (umbrales, rutas, secretos) y los
+jobs propios de este repositorio. Las acciones que siguen referenciándose en
+`.github/workflows/` van ancladas a SHA, con la versión en un comentario, y
+Dependabot las revisa cada semana (`.github/dependabot.yml`).
+
 | Workflow | Disparador | Qué hace |
 |---|---|---|
-| `ci.yml` | push a `master` / PR | ruff, pytest con cobertura ≥ 85 %, tests de cada servidor MCP, eval de ataques, smoke determinista del router, build de las 5 imágenes y `pip-audit` |
+| `ci.yml` | push a `master` / PR | `python-ci` (reutilizable): ruff, pytest con cobertura ≥ 85 %, `pip-audit` informativo y build de la imagen de la app. Jobs propios: tests de cada servidor MCP, eval de ataques + smoke determinista del router, actionlint + `docker compose config` de los dos compose, build de las 4 imágenes MCP |
 | `evals.yml` | nightly + manual, solo con `RUN_LLM_EVALS=true` | Runner self-hosted GPU: tool eval con LLM real (≥0.9). El de ataques se movió a `ci.yml` para que bloquee los PR |
-| `docker.yml` | tag `v*` | buildx multi-imagen (app + 4 MCP) → GHCR del propietario del repo |
-| `deploy-vps.yml` | tras docker | SSH al VPS, `compose pull/up`, smoke test |
-| `deploy-hf.yml` | tag `v*` | Sincroniza `space/` al HF Space de demo |
+| `docker.yml` | tag `v*` | buildx multi-imagen (app + 4 MCP) → GHCR del propietario del repo, etiquetas `X.Y.Z` y `latest` |
+| `deploy-vps.yml` | tras `docker` / manual (etiqueta) | `deploy-vps` (reutilizable): SSH al VPS, `compose pull/up` de la versión publicada, salud con reintentos desde el VPS y rollback |
+| `deploy-hf.yml` | tag `v*` / manual | Sincroniza `space/` al HF Space de demo |
 
 ## Puntos de extensión
 

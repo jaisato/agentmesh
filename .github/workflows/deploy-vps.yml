@@ -1,4 +1,9 @@
-# Despliegue al VPS tras publicar imágenes: compose pull/up + smoke test
+# Despliegue al VPS tras publicar las imágenes. El workflow reutilizable de
+# jaisato/.github hace el trabajo: ssh nativo con la clave y la huella del
+# servidor fijadas como secretos, `docker compose pull && up -d`, comprobación
+# de salud con reintentos desde el propio VPS y vuelta a la imagen anterior si
+# no responde. Aquí solo se decide qué etiqueta desplegar y se le pasan la
+# imagen, la ruta del compose y los secretos (README > «Despliegue a producción»).
 name: deploy-vps
 
 on:
@@ -6,57 +11,68 @@ on:
     workflows: [docker]
     types: [completed]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Etiqueta de imagen a desplegar (p. ej. 0.2.0 o v0.2.0; por defecto, latest)"
+        required: false
+        default: latest
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
   group: deploy-vps
   cancel-in-progress: false
 
 jobs:
-  deploy:
+  # docker.yml publica cada release `vX.Y.Z` como `X.Y.Z` (y `latest`). Se
+  # despliega la versión exacta y no `latest`: así el rollback del reutilizable
+  # (que re-exporta AM_IMAGE_TAG con la etiqueta anterior) devuelve las cinco
+  # imágenes a la vez, porque las etiquetas anteriores siguen en el VPS.
+  tag:
+    name: Etiqueta a desplegar
     runs-on: ubuntu-latest
     if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
-      - name: Desplegar por SSH
-        uses: appleboy/ssh-action@v1.2.0
+      - id: tag
         env:
-          # Por `envs:` y no interpolado en el script: en la línea de
-          # comandos el secreto queda visible en la tabla de procesos del
-          # VPS y en el historial de la shell.
-          AM_APPROVAL_SECRET: ${{ secrets.AM_APPROVAL_SECRET }}
-          AM_AUDIT_SECRET: ${{ secrets.AM_AUDIT_SECRET }}
-          AM_API_TOKEN: ${{ secrets.AM_API_TOKEN }}
-        with:
-          host: ${{ secrets.VPS_HOST }}
-          username: ${{ secrets.VPS_USER }}
-          key: ${{ secrets.VPS_SSH_KEY }}
-          envs: AM_APPROVAL_SECRET,AM_AUDIT_SECRET,AM_API_TOKEN
-          script: |
-            set -euo pipefail
-            cd /opt/agentmesh
-            # El override de producción es obligatorio: sin él compose
-            # reconstruiría desde fuente en vez de usar las imágenes de GHCR.
-            COMPOSE="docker compose -f compose.yaml -f compose.prod.yaml"
-            $COMPOSE pull
-            $COMPOSE up -d --remove-orphans
-            docker system prune -f
-
-      - name: Smoke test
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          # En un run disparado por tag, head_branch es el nombre del tag.
+          HEAD_REF: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
-          # Reintentos en vez de un `sleep 20` a ciegas: el arranque depende
-          # de que los cuatro servidores MCP pasen su healthcheck.
-          for intento in $(seq 1 30); do
-            if respuesta=$(curl --fail --silent --max-time 10 "${{ secrets.VPS_HEALTH_URL }}"); then
-              echo "$respuesta"
-              # `graph_ready` no basta: la plataforma puede arrancar con los
-              # agentes sin ninguna tool si los servidores MCP no respondieron.
-              echo "$respuesta" | grep -q '"status": *"ok"' && exit 0
-              echo "La API responde pero está degradada; reintentando…"
-            fi
-            sleep 5
-          done
-          echo "La API no llegó a estado 'ok'" >&2
-          exit 1
+          tag="${INPUT_TAG:-$HEAD_REF}"
+          tag="${tag#v}"
+          tag="${tag:-latest}"
+          # Solo lo que docker.yml puede haber publicado: latest o X.Y.Z[-pre].
+          if [[ ! "$tag" =~ ^(latest|[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?)$ ]]; then
+            echo "::error::Etiqueta no válida: '$tag' (se espera latest o X.Y.Z)"
+            exit 1
+          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+  deploy:
+    needs: tag
+    permissions: {}
+    uses: jaisato/.github/.github/workflows/deploy-vps.yml@main
+    with:
+      # La imagen de api y ui; el reutilizable la usa para localizar el
+      # contenedor en ejecución y anotar la etiqueta anterior para el rollback.
+      image: ghcr.io/jaisato/agentmesh-app
+      tag: ${{ needs.tag.outputs.tag }}
+      # compose.prod.yaml lee la etiqueta de AM_IMAGE_TAG, no de IMAGE_TAG.
+      tag-variable: AM_IMAGE_TAG
+      compose-path: /opt/agentmesh
+      # El override de producción es obligatorio: sin él compose reconstruiría
+      # desde fuente en vez de usar las imágenes de GHCR.
+      compose-files: compose.yaml:compose.prod.yaml
+      # Se consulta desde el VPS: el puerto solo escucha en 127.0.0.1
+      # (AM_BIND_ADDRESS) y no hace falta exponerlo para el smoke test.
+      health-url: http://localhost:8030/health
+      environment: production
+    secrets:
+      DEPLOY_HOST: ${{ secrets.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ secrets.DEPLOY_USER }}
+      DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+      DEPLOY_HOST_KEY: ${{ secrets.DEPLOY_HOST_KEY }}
