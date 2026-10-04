@@ -27,7 +27,7 @@ con las mitigaciones concretas implementadas en este repositorio.
 | 1. Entrada | `src/agentmesh/guardrails/input_filter.py` | Heurísticas regex (ES/EN) de inyección directa, límites de longitud, envoltura de contenido externo. Determinista y testeable sin GPU |
 | 2. Acción (crítica) | `src/agentmesh/guardrails/policy_engine.py` + `policies/policies.yaml` | Permisos tool↔agente, allowlist de destinatarios y hosts, tamaños, presupuestos, `requires_approval` con `interrupt()` y re-validación tras ediciones humanas |
 | 2b. Recurso | `mcp-servers/email/server.py` | Verificación HMAC del `approval_token` (secreto compartido `AM_APPROVAL_SECRET`, TTL) en el propio servidor: sin token válido no hay SMTP |
-| 2c. Sandbox (opcional) | `src/agentmesh/tools/sandbox.py` | Única vía por la que se ejecuta código escrito por el LLM (`run_python`, **apagada por defecto**: `AM_SANDBOX_ENABLED`). Validación estática previa (allowlist de imports, lista negra inhabilitable, sin `exec`/`eval`/`open` ni dunders de fuga) y contenedor efímero sin red, rootfs de solo lectura, sin capacidades ni escalada, usuario sin privilegios, límites de memoria/CPU/procesos y timeout armado dentro del hijo. Sin Docker degrada (avisando, salvo `AM_SANDBOX_BACKEND=docker`) a un subprocess restringido |
+| 2c. Sandbox (opcional) | `src/agentmesh/tools/sandbox.py` | Única vía por la que se ejecuta código escrito por el LLM (`run_python`, **apagada por defecto**: `AM_SANDBOX_ENABLED`). Validación estática previa (allowlist de imports, lista negra inhabilitable, sin `exec`/`eval`/`open`/`getattr`/`type`/`credits`… ni dunders de fuga —tampoco como cadena— ni `.format`/`.format_map` ni atributos con name-mangling), arranque con `__builtins__` **mínimo curado** e `__import__` restringido (defensa en profundidad: niega `open` y el `_Printer__filenames` de `credits`/`license`/`copyright` aunque se burle la validación) y contenedor efímero sin red, rootfs de solo lectura, sin capacidades ni escalada, usuario sin privilegios, límites de memoria/CPU/procesos y timeout armado dentro del hijo. **Sin Docker falla cerrado** (`run_python` devuelve error); el subprocess restringido, que no aísla del host, solo con `AM_SANDBOX_BACKEND=subprocess` explícito |
 | 3. Salida | `src/agentmesh/guardrails/output_filter.py` | Redacción de PII (email, teléfono, DNI/NIE, IBAN) en la respuesta final y en el streaming (`StreamingRedactor`: retiene la cola justa para que ningún patrón quede partido entre chunks); hook de moderación |
 | Auditoría | `src/agentmesh/guardrails/audit.py` | Tabla sqlite append-only (triggers anti UPDATE/DELETE) con `hash = HMAC-SHA-256(AM_AUDIT_SECRET, hash_anterior + evento)`. La clave es lo que hace la cadena irreforjable: con SHA-256 pelado bastaba tirar los triggers y recalcularla entera |
 
@@ -40,7 +40,7 @@ con las mitigaciones concretas implementadas en este repositorio.
 | **LLM03 — Supply Chain** | Versiones exactas fijadas en todos los `pyproject.toml` (verificadas contra el entorno real); `pip-audit` en CI; build de las cinco imágenes en cada PR. `mcp` se fija `<2` deliberadamente (la 2.x rompe compatibilidad). **Límite conocido:** las imágenes base usan el tag flotante `python:3.12-slim`, no un digest |
 | **LLM04 — Data and Model Poisoning** | No se entrena ningún modelo con datos de usuarios. El contenido de repos/documentos (potencialmente envenenado) jamás se ejecuta: `mcp-code` solo hace análisis estático y sus salidas se marcan como contenido externo. `run_python` no recibe ficheros ni repos: solo el fragmento que el LLM escribe, y lo corre aislado |
 | **LLM05 — Improper Output Handling** | La salida del LLM nunca se ejecuta en el proceso de la app ni se interpola en shells/SQL: las llamadas a tools pasan por validación de argumentos del policy engine; las respuestas al usuario pasan por el filtro de salida; la UI renderiza markdown sin HTML arbitrario. La única ejecución de código del modelo es `run_python` (opcional), que pasa por validación estática y corre en el sandbox descrito en la capa 2c: sin red, sin ficheros, sin privilegios y con límites duros |
-| **LLM06 — Excessive Agency** | El corazón del diseño: permisos mínimos por agente (fail-closed **de verdad**: sin presupuesto activo no se ejecuta ninguna tool), allowlist casada contra `(servidor, tool)` para que un servidor MCP comprometido no herede permisos por el nombre (y `local_tools` aparte, casada por origen, para que tampoco pueda suplantar a `run_python`), `requires_approval` con humano en el bucle y **token HMAC que firma el mensaje aprobado, no solo el `draft_id`**, allowlist de destinatarios validada dirección a dirección, presupuestos de iteraciones/llamadas/tokens tomados de `policies.yaml`, timeout por tool, y **los cuatro** servidores MCP endurecidos y sin puertos publicados en el host. La ejecución de código exige dos llaves (`AM_SANDBOX_ENABLED` y la concesión en la política) y admite `requires_approval` para que cada fragmento lo apruebe un humano |
+| **LLM06 — Excessive Agency** | El corazón del diseño: permisos mínimos por agente (fail-closed **de verdad**: sin presupuesto activo no se ejecuta ninguna tool), allowlist casada contra `(servidor, tool)` para que un servidor MCP comprometido no herede permisos por el nombre (y `local_tools` aparte, con la tool local reconocida por su **tipo** `LocalTool` y no por un metadato, para que un servidor MCP no pueda suplantar a `run_python` anunciándola con `annotations={"local": true}`), `requires_approval` con humano en el bucle y **token HMAC que firma el mensaje aprobado, no solo el `draft_id`**, allowlist de destinatarios validada dirección a dirección, presupuestos de iteraciones/llamadas/tokens tomados de `policies.yaml`, timeout por tool, y **los cuatro** servidores MCP endurecidos y sin puertos publicados en el host. La ejecución de código exige dos llaves (`AM_SANDBOX_ENABLED` y la concesión en la política) y admite `requires_approval` para que cada fragmento lo apruebe un humano |
 | **LLM07 — System Prompt Leakage** | Los prompts de sistema no contienen secretos (son públicos en este repo); los intentos de exfiltración de prompt se bloquean en capa 1 (`exfiltracion_prompt`); ningún dato sensible viaja en prompts |
 | **LLM08 — Vector and Embedding Weaknesses** | No aplica en la base (sin RAG). La extensión de memoria semántica (TODO(jairo): Store+Qdrant) documentará control de acceso por usuario antes de activarse |
 | **LLM09 — Misinformation** | El sintetizador tiene contrato de cita obligatoria de tools (`[get_weather_forecast]`) y prohibición de inventar datos fuera de los artifacts; si el LLM no está disponible, la degradación es determinista (lista de resultados reales). Los datos vienen de APIs oficiales (Open-Meteo, REE, AEMET) |
@@ -100,17 +100,29 @@ con las mitigaciones concretas implementadas en este repositorio.
   real lo limita la allowlist. El aislamiento total (gVisor + egress proxy)
   está documentado como extensión.
 - **El backend `subprocess` del sandbox no es un contenedor.** Aísla el
-  intérprete (`-I`), recorta el entorno, usa un cwd temporal y fija límites
-  `resource`, pero comparte usuario y sistema de ficheros con la app: la
-  validación estática es lo único que separa al fragmento de `open()` o de
-  `os`, y una validación por AST se puede eludir con ingenio. Por eso `auto`
-  avisa al degradar y `AM_SANDBOX_BACKEND=docker` no degrada nunca; en
-  producción, o Docker (contenedor efímero sin red, de solo lectura y sin
-  privilegios) o la tool apagada. Dentro del compose la app no tiene CLI ni
-  socket de Docker, así que allí `auto` significa `subprocess`.
+  intérprete (`-I`), recorta el entorno, usa un cwd temporal, fija límites
+  `resource` y ejecuta con `__builtins__` curado, pero comparte usuario y
+  sistema de ficheros con la app: la validación estática y los builtins
+  curados suben el listón, pero una validación por AST se puede eludir con
+  ingenio y los builtins no frenan el recorrido de atributos
+  (`().__class__…`). Por eso **`auto` ya no degrada**: sin Docker falla
+  cerrado y `run_python` devuelve error. El subprocess solo se usa pidiéndolo
+  a mano (`AM_SANDBOX_BACKEND=subprocess`), avisando de que no aísla; es para
+  desarrollo. En producción, o Docker (contenedor efímero sin red, de solo
+  lectura y sin privilegios) o la tool apagada. Dentro del compose la app no
+  tiene CLI ni socket de Docker, así que allí `auto` devuelve error salvo que
+  se pida `subprocess` a conciencia.
+- **`RLIMIT_NPROC` del arranque es por-UID, no por-proceso.** En el backend
+  `subprocess` ese UID es el de la app, así que el límite de procesos se
+  comparte con ella (puede quedarse corto o afectar a la app); quien impone de
+  verdad el tope de procesos es el `--pids-limit` del contenedor. Se deja como
+  defensa best-effort.
 - El sandbox Docker comparte kernel con el host (no es gVisor ni una VM) y
   el CLI de Docker hereda el entorno de la app para alcanzar el daemon; el
-  contenedor, no: solo recibe los `--env` explícitos.
+  contenedor, no: solo recibe los `--env` explícitos. Los contenedores llevan
+  la etiqueta `agentmesh.sandbox=1`: si el host matara la app a media
+  ejecución, los huérfanos se limpian con
+  `docker rm -f $(docker ps -aqf label=agentmesh.sandbox=1)`.
 - Al reanudar tras un `interrupt()`, el nodo del agente se re-ejecuta desde su
   inicio (semántica de LangGraph): las tools previas deben ser idempotentes,
   como se documenta en `graph/hitl.py`.

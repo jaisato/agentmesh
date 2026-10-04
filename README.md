@@ -51,7 +51,7 @@ flowchart TB
 | MCP streamable-http (no stdio) | Cada servidor de tools es un microservicio aislable, versionable e interoperable (sirve también a Claude Desktop) | [ADR-0002](docs/adr/0002-mcp-streamable-http-vs-stdio.md) |
 | Policy engine declarativo fuera del LLM | `policies.yaml` decide qué agente usa qué tool, allowlists y límites; el wrapper deniega con `PolicyViolation` y audita todo | [ADR-0003](docs/adr/0003-policy-engine-fuera-del-llm.md) |
 | El token de aprobación firma el mensaje | El HMAC cubre `(draft_id, to, subject, body)`: firmar solo el borrador dejaba redirigir el email tras la aprobación | [ADR-0004](docs/adr/0004-el-token-de-aprobacion-firma-el-mensaje.md) |
-| Sandbox de ejecución de código como tool local apagada por defecto | `run_python` corre en un contenedor efímero sin red ni escritura (o en un subprocess restringido, avisando); dos llaves para encenderla y la misma allowlist/auditoría que las tools MCP | [ADR-0005](docs/adr/0005-sandbox-de-ejecucion-de-codigo.md) |
+| Sandbox de ejecución de código como tool local apagada por defecto | `run_python` corre en un contenedor efímero sin red ni escritura (sin Docker falla cerrado; el subprocess restringido, que no aísla del host, solo si se pide a mano); dos llaves para encenderla y la misma allowlist/auditoría que las tools MCP | [ADR-0005](docs/adr/0005-sandbox-de-ejecucion-de-codigo.md) |
 
 Piezas clave:
 
@@ -169,7 +169,7 @@ completa en [.env.example](.env.example). Las más relevantes:
 | `POSTGRES_PASSWORD` | — (obligatoria con `--profile postgres`) | Contraseña del Postgres del compose; sin ella la imagen no inicializa la base |
 | `AM_MCP_*_URL` | `http://localhost:810X/mcp` | Endpoints de los 4 servidores MCP |
 | `AM_SANDBOX_ENABLED` | `false` | Activa la tool local `run_python` (ejecución de código del LLM en sandbox). Además debe estar concedida en `policies.yaml` (`local_tools` de `codigo`, ya incluida) |
-| `AM_SANDBOX_BACKEND` | `auto` | `auto` (Docker si responde, si no subprocess avisando), `docker` (nunca degrada: sin daemon la tool devuelve error) o `subprocess` (aislamiento reducido) |
+| `AM_SANDBOX_BACKEND` | `auto` | `auto` (Docker si responde; si no, **falla cerrado**: la tool devuelve error, no degrada), `docker` (igual: sin daemon devuelve error) o `subprocess` (**no aísla del host**: solo desarrollo, hay que pedirlo a mano) |
 | `AM_SANDBOX_IMAGE` | `python:3.12-slim` | Imagen del contenedor efímero; debe estar ya en el host (sin red no se descarga) |
 | `AM_SANDBOX_TIMEOUT_S` / `AM_SANDBOX_MEMORY_MB` / `AM_SANDBOX_CPUS` / `AM_SANDBOX_PIDS` | `30` / `512` / `1` / `64` | Límites por ejecución (tiempo, memoria, CPU, procesos). Fuera de cota la app no arranca |
 | `AM_SANDBOX_MAX_OUTPUT_CHARS` | `8000` | Tope de stdout y stderr que vuelve al LLM (cada uno) |
@@ -252,19 +252,25 @@ y falla cerrada:
 
 | Pieza | Qué impone |
 |---|---|
-| Validación previa (AST) | Lista blanca de imports (stdlib segura o `AM_SANDBOX_ALLOWED_IMPORTS`) y lista negra que no se puede habilitar (red, procesos, ficheros, FFI, `importlib`, `ctypes`…); sin `exec`/`eval`/`open`/`__import__` ni los dunders de las fugas clásicas (`__subclasses__`, `__globals__`…), tampoco como cadena para `getattr` indirectos. Sube el listón; la barrera es el contenedor |
-| Backend `docker` | Contenedor **efímero** por ejecución: `--network none`, `--read-only` (solo `/tmp` en tmpfs `noexec`), `--cap-drop ALL`, `no-new-privileges`, usuario `65534:65534`, `--memory`, `--cpus`, `--pids-limit` y `--pull never`. El código entra por stdin (ni volúmenes ni rutas del host) y el contenedor se destruye siempre, también al expirar |
-| Backend `subprocess` | Respaldo cuando no hay Docker: intérprete aislado (`-I`), entorno mínimo (sin `AM_*` ni claves), cwd temporal que se borra, límites `resource` (memoria, CPU, procesos, tamaño de fichero) fijados dentro del hijo y grupo de procesos propio para matar a toda la descendencia. **Comparte usuario y ficheros con la app**: `auto` lo usa avisando y `docker` explícito nunca degrada |
+| Validación previa (AST) | Lista blanca de imports (stdlib segura o `AM_SANDBOX_ALLOWED_IMPORTS`) y lista negra que no se puede habilitar (red, procesos, ficheros, FFI, `importlib`, `ctypes`…); sin `exec`/`eval`/`open`/`__import__`/`getattr`/`type`/`setattr`/`credits`/`license`/`copyright`/`help`…, sin los dunders de las fugas clásicas (`__subclasses__`, `__globals__`, `__base__`, `__class_getitem__`…) ni `.format`/`.format_map`, y rechazando cadenas con dunders (`__x__`) y atributos con name-mangling (`_Clase__attr`). Sube el listón; la barrera es el contenedor |
+| Builtins curados del arranque | El fragmento se ejecuta con un `__builtins__` **mínimo** (lista blanca de funciones/tipos puros y excepciones; sin `open`, `getattr`, `type`, `credits`…) y un `__import__` restringido a la allowlist. Defensa en profundidad: vale **aunque** el fragmento burlara la validación estática (p. ej. el `_Printer__filenames` de `credits`/`license`/`copyright`, que leería un fichero del host). No frena el recorrido de atributos (`().__class__…`): eso lo ataja el AST o aísla Docker |
+| Backend `docker` | Contenedor **efímero** por ejecución: `--network none`, `--read-only` (solo `/tmp` en tmpfs `noexec`), `--cap-drop ALL`, `no-new-privileges`, usuario `65534:65534`, `--memory`, `--cpus`, `--pids-limit`, `--pull never` y etiqueta `agentmesh.sandbox=1`. El código entra por stdin (ni volúmenes ni rutas del host) y el contenedor se destruye siempre, también al expirar |
+| Backend `subprocess` | **No aísla del host** (comparte usuario y ficheros con la app): intérprete aislado (`-I`), entorno mínimo (sin `AM_*` ni claves), cwd temporal que se borra, límites `resource` (memoria, CPU, procesos, tamaño de fichero) y grupo de procesos propio. Solo para desarrollo y **hay que pedirlo a mano** (`AM_SANDBOX_BACKEND=subprocess`): ni `auto` ni `docker` degradan a él |
 | En ambos | Timeout armado dentro del hijo (y desde fuera como red), captura de salida acotada (un `print` infinito no agota la memoria de la app), truncado para el LLM y cualquier fallo devuelto como observación, nunca como excepción |
 
 La tool pasa por el **mismo policy engine** que las MCP: `local_tools` en
-`policies.yaml` (lista aparte de `tools`, casada por origen para que un
-servidor MCP no pueda suplantarla), presupuesto, auditoría y, si se quiere,
-`requires_approval: true` para que un humano vea y apruebe cada fragmento.
-Sin Docker en el host de la app (p. ej. dentro del compose), `auto` cae al
-backend `subprocess`; para exigir contenedor, `AM_SANDBOX_BACKEND=docker`
-con el CLI y el socket accesibles y la imagen ya descargada
-(`docker pull python:3.12-slim`).
+`policies.yaml` (lista aparte de `tools`; la tool local se reconoce por su
+**tipo** `LocalTool`, no por un metadato, para que un servidor MCP no pueda
+suplantarla anunciándola con `annotations={"local": true}`), presupuesto,
+auditoría y, si se quiere, `requires_approval: true` para que un humano vea y
+apruebe cada fragmento. Sin Docker en el host de la app (p. ej. dentro del
+compose), `auto` **falla cerrado** y `run_python` devuelve error: para
+ejecutar sin aislamiento en desarrollo hay que fijar
+`AM_SANDBOX_BACKEND=subprocess` a conciencia; para exigir contenedor,
+`AM_SANDBOX_BACKEND=docker` con el CLI y el socket accesibles y la imagen ya
+descargada (`docker pull python:3.12-slim`). Contenedores huérfanos (si el
+host matara la app a media ejecución) se limpian por su etiqueta:
+`docker rm -f $(docker ps -aqf label=agentmesh.sandbox=1)`.
 
 ## Despliegue a producción
 

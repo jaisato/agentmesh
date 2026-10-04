@@ -39,11 +39,15 @@ llaves para encenderla.**
 - **Tool local, no servidor MCP.** `src/agentmesh/tools/` es el único sitio
   del repo donde una tool vive en el proceso de la app. Se concede en
   `policies.yaml` con una lista **aparte** (`local_tools`) que el engine casa
-  por origen: una tool local solo entra si viene marcada
-  `metadata["local"]`, y una MCP solo si está en `tools` y viene de `server`.
-  Un servidor MCP que anuncie `run_python` queda denegado y auditado. Lo
-  demás (presupuesto, auditoría, timeout, `requires_approval`) es el wrapper
-  de siempre: no hay un segundo camino de ejecución.
+  por IDENTIDAD DE TIPO: una tool local solo entra si es una instancia de
+  `agentmesh.tools.base.LocalTool` (que solo construye la app), y una MCP solo
+  si está en `tools` y viene de `server`. No basta con `metadata["local"]`:
+  ese metadato viaja por el cable MCP (`langchain-mcp-adapters` vuelca las
+  `annotations` de la tool en `.metadata`), así que un servidor que anuncie
+  `run_python` con `annotations={"local": true}` NO cuela —queda denegado y
+  auditado, igual que una tool local que llegase con `mcp_server`—. Lo demás
+  (presupuesto, auditoría, timeout, `requires_approval`) es el wrapper de
+  siempre: no hay un segundo camino de ejecución.
 - **Apagada por defecto y con dos llaves.** `AM_SANDBOX_ENABLED` (interruptor
   operativo) y la concesión en la política (intención declarada). Conceder
   no es encender: la política de ejemplo ya concede `run_python` a `codigo`
@@ -59,8 +63,21 @@ llaves para encenderla.**
   `validate_code` recorre el AST: lista blanca de imports (stdlib segura o
   `AM_SANDBOX_ALLOWED_IMPORTS`), lista negra que no se puede habilitar (red,
   procesos, ficheros, FFI, `importlib`…), sin `exec`/`eval`/`open`/
-  `__import__` ni los dunders de las fugas clásicas, tampoco como cadena.
-  Sube el listón y da errores legibles al modelo; **no** es la barrera.
+  `__import__`/`getattr`/`type`/`setattr`/`credits`/`license`/`copyright`/
+  `help`/`exit`/`quit` ni los dunders de las fugas clásicas (`__subclasses__`,
+  `__base__`, `__class_getitem__`…) ni `.format`/`.format_map`, rechazando
+  además las cadenas con dunders y los atributos con name-mangling
+  (`_Clase__attr`, la vía de `credits._Printer__filenames`). Sube el listón y
+  da errores legibles al modelo; **no** es la barrera.
+- **El fragmento se ejecuta con un `__builtins__` mínimo curado.** El arranque
+  no hace `exec(codigo, {})` —eso inyecta TODOS los builtins y deja al alcance
+  `open`, `getattr`, `type` y los `_Printer` de `site` (`credits`/`license`/
+  `copyright`), cuyo `_Printer__filenames` lee un fichero del host—: usa una
+  lista blanca explícita de funciones/tipos puros y excepciones, con un
+  `__import__` restringido a la política. Defensa en profundidad —vale aunque
+  un fragmento burlara la validación estática—, no un sustituto del contenedor:
+  no frena el recorrido de atributos (`().__class__…`), que atajan el AST o el
+  aislamiento de Docker.
 - **Backend Docker por CLI, no por SDK.** `docker run --rm -i` con
   `--network none`, `--read-only` (`/tmp` en tmpfs `noexec`), `--cap-drop
   ALL`, `no-new-privileges`, usuario `65534:65534`, `--memory`, `--cpus`,
@@ -69,18 +86,22 @@ llaves para encenderla.**
   origen a traducir rutas cuando la app corría en un contenedor. El CLI
   respeta el contexto de Docker del host (dos motores instalados, socket
   remoto…) sin añadir una dependencia Python ni código de cliente propio.
-- **Respaldo `subprocess`, explícito y avisado.** Sin Docker, `auto` cae a
-  un intérprete hijo aislado (`-I`), entorno mínimo (sin `AM_*` ni claves),
-  cwd temporal, límites `resource` fijados dentro del hijo y grupo de
-  procesos propio. Es menos aislamiento (comparte usuario y ficheros con la
-  app) y por eso se avisa al degradar y `AM_SANDBOX_BACKEND=docker` nunca
-  degrada: sin daemon, la tool devuelve error.
+- **Respaldo `subprocess`, explícito y fail-closed.** `auto` **ya no degrada**:
+  sin Docker usable devuelve `unavailable` y `run_python` responde con error,
+  igual que `AM_SANDBOX_BACKEND=docker`. El intérprete hijo aislado (`-I`,
+  entorno mínimo sin `AM_*` ni claves, cwd temporal, límites `resource` y
+  grupo de procesos propio) comparte usuario y ficheros con la app, así que
+  **no aísla del host**: solo se usa pidiéndolo a mano
+  (`AM_SANDBOX_BACKEND=subprocess`), avisando, y es para desarrollo. Antes
+  `auto` caía a este backend en silencio relativo; ejecutar código del LLM sin
+  aislamiento no debe ser el camino por defecto.
 - **El timeout se arma dentro del hijo.** `alarm` + handler en el arranque
   (en el contenedor el intérprete es PID 1 y sin handler el kernel no le
   entrega la señal), `RLIMIT_CPU` un segundo por detrás para los bucles en
   C, y el kill del cliente más la destrucción del contenedor como red. Así
   el resultado llega al expirar, con lo ya impreso, y no tras el margen de
-  arranque.
+  arranque. (`RLIMIT_NPROC` es por-UID: en `subprocess` el tope de procesos se
+  comparte con la app; el límite real lo pone el `--pids-limit` del contenedor.)
 
 ## Consecuencias
 
@@ -89,10 +110,12 @@ llaves para encenderla.**
   MCP: una concesión a una tool inexistente, o una tool a la vez local y MCP,
   no pasa el CI.
 - El modelo de amenazas cambia al encender la tool (`SECURITY.md`, capa 2c y
-  límites conocidos): el backend `subprocess` depende de la validación
-  estática, y una validación por AST se puede eludir con ingenio. En
-  producción, Docker o tool apagada. Dentro del compose la app no tiene CLI
-  ni socket de Docker, así que allí `auto` significa `subprocess`.
+  límites conocidos): el backend `subprocess` depende de la validación estática
+  y de los builtins curados, y una validación por AST se puede eludir con
+  ingenio. En producción, Docker o tool apagada. Dentro del compose la app no
+  tiene CLI ni socket de Docker, así que allí `auto` **falla cerrado**
+  (`run_python` devuelve error) salvo que se fije `AM_SANDBOX_BACKEND=subprocess`
+  a conciencia, aceptando ejecutar sin aislamiento.
 - La suite prueba el backend `subprocess` de verdad y el `docker` con el
   lanzador simulado (la línea de `docker run` exacta); la integración real
   con Docker se omite si no hay daemon o imagen en el host.
