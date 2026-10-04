@@ -64,7 +64,7 @@ def make_run_python_tool(settings: Settings, *, runner: SandboxRunner | None = N
     """
     if not settings.sandbox_enabled:
         return None
-    from langchain_core.tools import StructuredTool  # lazy
+    from agentmesh.tools.base import LocalTool  # lazy
 
     runner = runner or SandboxRunner(SandboxPolicy.from_settings(settings))
     # Se resuelve el backend al arrancar, no en la primera llamada: así el
@@ -77,13 +77,16 @@ def make_run_python_tool(settings: Settings, *, runner: SandboxRunner | None = N
             logger.info("run_python sin éxito: %s", result.error)
         return json.dumps(result.to_dict(), ensure_ascii=False)
 
-    tool = StructuredTool.from_function(
+    # ``LocalTool`` (no ``StructuredTool``) es lo que el policy engine reconoce
+    # como tool local, POR SU TIPO: un servidor MCP no puede instanciar esta
+    # clase ni, por tanto, suplantar a ``run_python`` (ver ``tools/base.py``).
+    tool = LocalTool.from_function(
         coroutine=run_python,
         name=TOOL_NAME,
         description=describe_tool(runner.policy),
         args_schema=RunPythonInput,
     )
-    # La marca que el policy engine casa contra ``local_tools``: sin ella la
-    # tool se trataría como MCP y quedaría denegada.
+    # El metadato se mantiene como señal secundaria (y para auditar intentos de
+    # suplantación), pero NO es lo que decide la clasificación.
     tool.metadata = {"local": True}
     return tool

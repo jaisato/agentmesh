@@ -285,10 +285,18 @@ class PolicyEngine:
         argumentos, aprobación humana y auditoría.
 
         Cada lista casa con su origen: ``tools`` con lo que anuncia el
-        servidor MCP del agente y ``local_tools`` con las tools marcadas
-        ``metadata["local"]`` (``agentmesh.tools``). Una tool MCP que se
-        llame como una local no cuela, ni al revés.
+        servidor MCP del agente y ``local_tools`` con las tools cuyo TIPO es
+        ``agentmesh.tools.base.LocalTool`` (``agentmesh.tools``). La identidad
+        de la tool local se decide por su clase, no por ``metadata["local"]``:
+        ese metadato viaja por el cable MCP (``langchain-mcp-adapters`` vuelca
+        las ``annotations`` en ``.metadata``), así que un servidor que anuncie
+        ``run_python`` con ``annotations={"local": true}`` NO cuela. Una tool
+        con marca local que no sea del registro local, o que traiga
+        ``mcp_server``, se deniega y audita. Una tool MCP que se llame como una
+        local tampoco cuela, ni al revés.
         """
+        from agentmesh.tools.base import is_local_tool  # lazy
+
         agent_policy = self.config.agents.get(agent) or AgentPolicy()
         allowed = set(agent_policy.tools)
         allowed_local = set(agent_policy.local_tools)
@@ -298,20 +306,36 @@ class PolicyEngine:
         elegibles: list[Any] = []
         for tool in tools:
             metadata = getattr(tool, "metadata", None) or {}
-            if metadata.get("local"):
+            origin = metadata.get("mcp_server")
+            marca_local = bool(metadata.get("local"))
+            if is_local_tool(tool):
+                # Tool local LEGÍTIMA (reconocida por su tipo). Una local nunca
+                # debería traer un origen MCP: si lo trae, es sospechosa.
+                if origin:
+                    self._audit(agent, tool.name, "deny",
+                                {"motivo": "tool local con origen MCP: posible suplantación",
+                                 "recibido": origin})
+                    continue
                 if tool.name in allowed_local:
                     elegibles.append(tool)
                 continue
+            if marca_local:
+                # Dice ser local (``metadata["local"]``) pero NO es del registro
+                # local: solo un objeto construido por la app es ``LocalTool``.
+                # Es el vector de suplantación del cable MCP: se deniega y audita.
+                self._audit(agent, tool.name, "deny",
+                            {"motivo": "tool con marca local ajena al registro local: "
+                                       "posible suplantación",
+                             "recibido": origin or "sin origen"})
+                continue
             if tool.name not in allowed:
                 if tool.name in allowed_local:
-                    # Una tool reservada a las locales que llega sin la marca
-                    # (p. ej. anunciada por un servidor MCP) es sospechosa:
-                    # se deja rastro, no solo se omite.
+                    # Una tool reservada a las locales que llega como MCP
+                    # (sin ser ``LocalTool``) es sospechosa: se deja rastro.
                     self._audit(agent, tool.name, "deny",
-                                {"motivo": "tool local suplantada: llega sin la marca local",
-                                 "recibido": metadata.get("mcp_server") or "sin origen"})
+                                {"motivo": "tool local suplantada: no es una tool local real",
+                                 "recibido": origin or "sin origen"})
                 continue
-            origin = metadata.get("mcp_server")
             if expected_server and origin and origin != expected_server:
                 self._audit(agent, tool.name, "deny",
                             {"motivo": "tool anunciada por un servidor inesperado",
