@@ -74,6 +74,34 @@ class Settings(BaseSettings):
     policies_path: str = "policies/policies.yaml"
     max_input_chars: int = 8000
 
+    # --- Sandbox de ejecución de código (tool local ``run_python``) ---
+    #: Apagado por defecto: ejecutar código escrito por el LLM cambia el
+    #: modelo de amenazas (SECURITY.md) y quien lo active debe saberlo.
+    #: Además de esta llave, la tool tiene que estar en ``local_tools`` del
+    #: agente en ``policies.yaml``.
+    sandbox_enabled: bool = False
+    #: ``auto`` usa Docker si el CLI responde y, si no, FALLA CERRADO: la tool
+    #: devuelve error (NO degrada a subprocess, que no aísla del host). El
+    #: backend ``subprocess`` solo se usa pidiéndolo a mano
+    #: (``AM_SANDBOX_BACKEND=subprocess``) y avisando; ``docker`` lo fuerza y
+    #: tampoco degrada si el daemon no responde.
+    sandbox_backend: str = "auto"
+    #: Imagen del contenedor efímero (solo stdlib: no hay red para instalar).
+    sandbox_image: str = "python:3.12-slim"
+    sandbox_timeout_s: float = 30.0
+    sandbox_memory_mb: int = 512
+    sandbox_cpus: float = 1.0
+    sandbox_pids: int = 64
+    #: Tope de stdout/stderr que vuelve al LLM (cada uno).
+    sandbox_max_output_chars: int = 8000
+    #: Módulos importables, separados por comas. Vacío = la lista por
+    #: defecto de stdlib (``DEFAULT_ALLOWED_IMPORTS``); ``*`` = cualquiera
+    #: salvo los bloqueados (red, procesos, ficheros, FFI), que no se
+    #: pueden habilitar.
+    sandbox_allowed_imports: str = ""
+    # Sin red y con el sistema de ficheros de solo lectura SIEMPRE: no son
+    # variables, son la política (``SandboxPolicy.validate`` lo exige).
+
     # --- API / UI ---
     api_host: str = "0.0.0.0"
     api_port: int = 8030

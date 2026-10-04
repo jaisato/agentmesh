@@ -34,6 +34,7 @@ flowchart TB
   A2 -->|MCP| M2[[mcp-docs :8102]]
   A3 -->|MCP| M3[[mcp-email :8103]]
   A4 -->|MCP| M4[[mcp-code :8104 · endurecido]]
+  A4 -.->|tool local run_python<br/>opcional| SB[[sandbox efímero<br/>sin red · FS solo lectura]]
   SYN --> GOUT[Filtro de salida<br/>redacción PII]
   GOUT --> GW
   POL[(policies.yaml)] -.autoriza.-> A1 & A2 & A3 & A4
@@ -50,6 +51,7 @@ flowchart TB
 | MCP streamable-http (no stdio) | Cada servidor de tools es un microservicio aislable, versionable e interoperable (sirve también a Claude Desktop) | [ADR-0002](docs/adr/0002-mcp-streamable-http-vs-stdio.md) |
 | Policy engine declarativo fuera del LLM | `policies.yaml` decide qué agente usa qué tool, allowlists y límites; el wrapper deniega con `PolicyViolation` y audita todo | [ADR-0003](docs/adr/0003-policy-engine-fuera-del-llm.md) |
 | El token de aprobación firma el mensaje | El HMAC cubre `(draft_id, to, subject, body)`: firmar solo el borrador dejaba redirigir el email tras la aprobación | [ADR-0004](docs/adr/0004-el-token-de-aprobacion-firma-el-mensaje.md) |
+| Sandbox de ejecución de código como tool local apagada por defecto | `run_python` corre en un contenedor efímero sin red ni escritura (sin Docker falla cerrado; el subprocess restringido, que no aísla del host, solo si se pide a mano); dos llaves para encenderla y la misma allowlist/auditoría que las tools MCP | [ADR-0005](docs/adr/0005-sandbox-de-ejecucion-de-codigo.md) |
 
 Piezas clave:
 
@@ -166,6 +168,12 @@ completa en [.env.example](.env.example). Las más relevantes:
 | `AM_BIND_ADDRESS` | `127.0.0.1` | IP del host donde compose publica los puertos (API, UI, MailHog, Postgres, Ollama). La UI no autentica: para acceso remoto, túnel SSH o proxy con autenticación, no `0.0.0.0` |
 | `POSTGRES_PASSWORD` | — (obligatoria con `--profile postgres`) | Contraseña del Postgres del compose; sin ella la imagen no inicializa la base |
 | `AM_MCP_*_URL` | `http://localhost:810X/mcp` | Endpoints de los 4 servidores MCP |
+| `AM_SANDBOX_ENABLED` | `false` | Activa la tool local `run_python` (ejecución de código del LLM en sandbox). Además debe estar concedida en `policies.yaml` (`local_tools` de `codigo`, ya incluida) |
+| `AM_SANDBOX_BACKEND` | `auto` | `auto` (Docker si responde; si no, **falla cerrado**: la tool devuelve error, no degrada), `docker` (igual: sin daemon devuelve error) o `subprocess` (**no aísla del host**: solo desarrollo, hay que pedirlo a mano) |
+| `AM_SANDBOX_IMAGE` | `python:3.12-slim` | Imagen del contenedor efímero; debe estar ya en el host (sin red no se descarga) |
+| `AM_SANDBOX_TIMEOUT_S` / `AM_SANDBOX_MEMORY_MB` / `AM_SANDBOX_CPUS` / `AM_SANDBOX_PIDS` | `30` / `512` / `1` / `64` | Límites por ejecución (tiempo, memoria, CPU, procesos). Fuera de cota la app no arranca |
+| `AM_SANDBOX_MAX_OUTPUT_CHARS` | `8000` | Tope de stdout y stderr que vuelve al LLM (cada uno) |
+| `AM_SANDBOX_ALLOWED_IMPORTS` | vacío (stdlib segura) | Módulos importables separados por comas; `*` = todos salvo los bloqueados (red, procesos, ficheros, FFI), que no se pueden habilitar |
 | `AM_SMTP_HOST` / `AM_SMTP_PORT` | `localhost` / `1025` | SMTP de mcp-email (MailHog en dev; en `compose.prod.yaml` se leen del `.env`) |
 | `AM_SMTP_TLS` | `0` | `starttls` (puerto 587) o `ssl` (465) para un SMTP real; `0` para MailHog |
 | `AM_SMTP_USER` / `AM_SMTP_PASSWORD` | vacío | Credenciales SMTP; solo se envían tras negociar TLS (con usuario y sin `AM_SMTP_TLS` el envío se rechaza) |
@@ -233,6 +241,36 @@ en [SECURITY.md](SECURITY.md):
 
 Auditoría append-only con hash encadenado (tampering detectable) y contenedor
 `mcp-code` endurecido (cap_drop, read_only, tmpfs, límites de memoria/pids).
+
+### Sandbox de ejecución de código (`run_python`, apagado por defecto)
+
+El agente `codigo` puede ejecutar fragmentos de Python escritos por el LLM
+—cálculos, comprobar un algoritmo— si se activa `AM_SANDBOX_ENABLED=true`.
+Es la acción más peligrosa que puede tener un agente, así que la política
+que la acota vive entera en [src/agentmesh/tools/sandbox.py](src/agentmesh/tools/sandbox.py)
+y falla cerrada:
+
+| Pieza | Qué impone |
+|---|---|
+| Validación previa (AST) | Lista blanca de imports (stdlib segura o `AM_SANDBOX_ALLOWED_IMPORTS`) y lista negra que no se puede habilitar (red, procesos, ficheros, FFI, `importlib`, `ctypes`…); sin `exec`/`eval`/`open`/`__import__`/`getattr`/`type`/`setattr`/`credits`/`license`/`copyright`/`help`…, sin los dunders de las fugas clásicas (`__subclasses__`, `__globals__`, `__base__`, `__class_getitem__`…) ni `.format`/`.format_map`, y rechazando cadenas con dunders (`__x__`) y atributos con name-mangling (`_Clase__attr`). Sube el listón; la barrera es el contenedor |
+| Builtins curados del arranque | El fragmento se ejecuta con un `__builtins__` **mínimo** (lista blanca de funciones/tipos puros y excepciones; sin `open`, `getattr`, `type`, `credits`…) y un `__import__` restringido a la allowlist. Defensa en profundidad: vale **aunque** el fragmento burlara la validación estática (p. ej. el `_Printer__filenames` de `credits`/`license`/`copyright`, que leería un fichero del host). No frena el recorrido de atributos (`().__class__…`): eso lo ataja el AST o aísla Docker |
+| Backend `docker` | Contenedor **efímero** por ejecución: `--network none`, `--read-only` (solo `/tmp` en tmpfs `noexec`), `--cap-drop ALL`, `no-new-privileges`, usuario `65534:65534`, `--memory`, `--cpus`, `--pids-limit`, `--pull never` y etiqueta `agentmesh.sandbox=1`. El código entra por stdin (ni volúmenes ni rutas del host) y el contenedor se destruye siempre, también al expirar |
+| Backend `subprocess` | **No aísla del host** (comparte usuario y ficheros con la app): intérprete aislado (`-I`), entorno mínimo (sin `AM_*` ni claves), cwd temporal que se borra, límites `resource` (memoria, CPU, procesos, tamaño de fichero) y grupo de procesos propio. Solo para desarrollo y **hay que pedirlo a mano** (`AM_SANDBOX_BACKEND=subprocess`): ni `auto` ni `docker` degradan a él |
+| En ambos | Timeout armado dentro del hijo (y desde fuera como red), captura de salida acotada (un `print` infinito no agota la memoria de la app), truncado para el LLM y cualquier fallo devuelto como observación, nunca como excepción |
+
+La tool pasa por el **mismo policy engine** que las MCP: `local_tools` en
+`policies.yaml` (lista aparte de `tools`; la tool local se reconoce por su
+**tipo** `LocalTool`, no por un metadato, para que un servidor MCP no pueda
+suplantarla anunciándola con `annotations={"local": true}`), presupuesto,
+auditoría y, si se quiere, `requires_approval: true` para que un humano vea y
+apruebe cada fragmento. Sin Docker en el host de la app (p. ej. dentro del
+compose), `auto` **falla cerrado** y `run_python` devuelve error: para
+ejecutar sin aislamiento en desarrollo hay que fijar
+`AM_SANDBOX_BACKEND=subprocess` a conciencia; para exigir contenedor,
+`AM_SANDBOX_BACKEND=docker` con el CLI y el socket accesibles y la imagen ya
+descargada (`docker pull python:3.12-slim`). Contenedores huérfanos (si el
+host matara la app a media ejecución) se limpian por su etiqueta:
+`docker rm -f $(docker ps -aqf label=agentmesh.sandbox=1)`.
 
 ## Despliegue a producción
 
@@ -334,6 +372,8 @@ Marcados en el código como `TODO(jairo)`:
 - **Sandbox gVisor/runsc** para `mcp-code` (hoy: cap_drop+read_only+tmpfs).
 - **Langfuse**: hooks de trazado no-op listos para conectar.
 - Nuevos servidores MCP: añadir contenedor + entrada en `policies.yaml`.
+- Nuevas tools locales: fábrica en `agentmesh.tools.local` + `local_tools` en
+  `policies.yaml` (`run_python` es la referencia).
 
 ## Estructura
 
@@ -348,13 +388,14 @@ agentmesh/
 │   ├── llm.py                    # LiteLLM lazy (acomplete + ChatLiteLLM)
 │   ├── graph/                    # state, supervisor, agents/, synthesizer, hitl, graph
 │   ├── guardrails/               # input_filter, policy_engine, output_filter, audit
+│   ├── tools/                    # tools locales: sandbox de código + run_python
 │   └── api/                      # FastAPI: chat SSE, sessions, approve, cancel, resume
 ├── mcp-servers/                  # 4 mini-proyectos autocontenidos (FastMCP)
 │   ├── publicdata/  ├── docs/  ├── email/  └── code/   # server.py, pyproject, Dockerfile, tests
 ├── ui/app.py                     # Streamlit: streaming, sesiones, aprobación editable
 ├── evals/                        # tool_selection.jsonl, attacks.jsonl, runners
 ├── tests/                        # suite raíz (sin red/GPU): 170+ tests, 91 % cobertura
-├── docs/adr/                     # 4 ADRs
+├── docs/adr/                     # 5 ADRs
 ├── space/                        # demo HF Space (modo borrador)
 ├── docker/Dockerfile.app         # imagen no-root de api+ui
 └── .github/workflows/            # ci, evals, docker, deploy-vps, deploy-hf

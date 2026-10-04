@@ -71,6 +71,26 @@ def test_el_catalogo_del_eval_coincide_con_la_politica(politica):
 
 def test_toda_tool_con_politica_propia_existe(politica):
     """Una regla sobre una tool inexistente es una falsa sensación de control."""
-    concedidas = {t for a in politica["agents"].values() for t in a["tools"]}
+    concedidas = {
+        t for a in politica["agents"].values() for t in a["tools"] + a.get("local_tools", [])
+    }
     huerfanas = set(politica.get("tools", {})) - concedidas
     assert not huerfanas, f"reglas para tools que nadie puede invocar: {sorted(huerfanas)}"
+
+
+def test_las_tools_locales_concedidas_existen_en_el_registro(politica):
+    """``local_tools`` se casa con ``agentmesh.tools``, no con ningún servidor MCP.
+
+    Conceder una tool local que no existe la dejaría denegada en silencio,
+    igual que una MCP sin política; y una tool local que se anunciase también
+    como MCP abriría la puerta a la suplantación que separa ambas listas.
+    """
+    from agentmesh.tools.local import LOCAL_TOOL_FACTORIES
+
+    locales = {t for a in politica["agents"].values() for t in a.get("local_tools", [])}
+    assert locales, "la política debería conceder al menos una tool local (run_python)"
+    assert locales <= set(LOCAL_TOOL_FACTORIES), (
+        f"local_tools concede tools que no existen: {sorted(locales - set(LOCAL_TOOL_FACTORIES))}"
+    )
+    mcp = {t for a in politica["agents"].values() for t in a["tools"]}
+    assert not locales & mcp, f"una tool no puede ser local y MCP a la vez: {sorted(locales & mcp)}"
