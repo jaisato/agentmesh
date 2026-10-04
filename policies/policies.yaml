@@ -53,6 +53,14 @@ agents:
       - delete_repo
       - run_static_analysis
       - propose_fixes
+    # Tools LOCALES: viven en el proceso de la app, no en el servidor MCP
+    # (src/agentmesh/tools). Lista aparte de `tools` a propósito: una tool
+    # MCP que se llame `run_python` no cuela aquí, ni una local en `tools`.
+    # Conceder no es encender: run_python solo existe con
+    # AM_SANDBOX_ENABLED=true (sandbox sin red, FS de solo lectura, límites
+    # de tiempo/memoria/CPU/procesos y validación previa del código).
+    local_tools:
+      - run_python
 
 # Reglas por tool (se combinan con las de agente)
 tools:
@@ -88,6 +96,14 @@ tools:
   propose_fixes:
     # Devuelve fragmentos del repo analizado: mismo trato de no confiable
     wrap_output_as_external: true
+  run_python:
+    # Tool local: el fragmento del LLM corre en el sandbox (AM_SANDBOX_*),
+    # que impone su propio timeout; este solo acota la espera del wrapper.
+    timeout_s: 120
+    # Con `true`, cada fragmento pasa por interrupt(): el humano ve el
+    # código y lo aprueba o lo rechaza antes de ejecutarse. Apagado por
+    # defecto porque el agente suele iterar varias veces sobre su código.
+    requires_approval: false
   get_weather_forecast:
     # Documental: dominios salientes que usa el servidor MCP publicdata
     url_allowlist_hosts:

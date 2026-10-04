@@ -10,8 +10,9 @@ Topología (ADR-0001):
 
 - ``guard_input``: filtro determinista anti-inyección (capa 1).
 - ``supervisor``: router LLM con fallback por reglas; controla presupuesto.
-- agentes: subgrafos ReAct con tools MCP envueltas por el policy engine
-  (capa 2); ``send_email`` interrumpe SIEMPRE para aprobación humana.
+- agentes: subgrafos ReAct con tools MCP (y locales, como ``run_python``)
+  envueltas por el policy engine (capa 2); ``send_email`` interrumpe
+  SIEMPRE para aprobación humana.
 - ``clarify``: interrupt de aclaración al usuario.
 - ``synthesizer``: única redacción final + filtro de salida (capa 3).
 
@@ -428,17 +429,22 @@ async def open_checkpointer(settings: Settings) -> AsyncIterator[Any]:
 async def build_default_graph(
     settings: Settings, checkpointer: Any
 ) -> tuple[Any, dict[str, list[str]]]:
-    """Grafo de producción: tools MCP reales + LLM LiteLLM + auditoría.
+    """Grafo de producción: tools MCP reales + tools locales + LLM + auditoría.
 
     Devuelve también el inventario de tools por agente para que ``/health``
     pueda decir si la plataforma está realmente operativa o solo arrancada.
     """
     from agentmesh.graph.mcp_client import load_mcp_tools_by_agent  # lazy
     from agentmesh.llm import chat_model  # lazy
+    from agentmesh.tools.local import load_local_tools_by_agent  # lazy
 
     audit = AuditLog(settings.audit_db)
     policy = PolicyEngine.from_yaml(settings.policies_path, audit=audit)
     tools_by_agent = await load_mcp_tools_by_agent(settings)
+    # Tools locales (hoy ``run_python`` si AM_SANDBOX_ENABLED): entran por
+    # la misma allowlist y el mismo wrapper que las MCP.
+    for agent, locales in load_local_tools_by_agent(settings, policy).items():
+        tools_by_agent.setdefault(agent, []).extend(locales)
     graph = await build_graph(
         settings=settings,
         llm=chat_model(settings),

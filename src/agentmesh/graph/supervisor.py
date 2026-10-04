@@ -63,7 +63,8 @@ KEYWORD_RULES: list[tuple[AgentName, re.Pattern[str]]] = [
         "codigo",
         re.compile(
             r"\b(repo\w*|repositori\w+|github|gitlab|c[oó]digo|an[aá]lisis\s+est[aá]tico|"
-            r"clona\w*|ruff|bandit|radon|lint\w*|bugs?|deuda\s+t[eé]cnica|refactor\w*)\b",
+            r"clona\w*|ruff|bandit|radon|lint\w*|bugs?|deuda\s+t[eé]cnica|refactor\w*|"
+            r"python|script\w*)\b",
             re.IGNORECASE,
         ),
     ),
@@ -84,7 +85,8 @@ en UNO de estos agentes y responde SOLO con un objeto JSON:
 - "datos": meteorología (Open-Meteo/AEMET), precio de la luz (REE), geocodificación.
 - "documentos": convertir documentos (pandoc), extraer texto, preparar resúmenes de ficheros.
 - "comunicaciones": redactar borradores de email y enviarlos (con aprobación humana).
-- "codigo": clonar repositorios permitidos y ejecutar análisis estático.
+- "codigo": clonar repositorios permitidos, ejecutar análisis estático y ejecutar
+  fragmentos de Python en un sandbox (cálculos, comprobar un algoritmo).
 - "clarify": la petición es ambigua; hay que preguntar al usuario.
 - "synthesize": no hace falta ningún agente más; redactar la respuesta final.
 

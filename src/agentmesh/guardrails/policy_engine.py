@@ -78,6 +78,12 @@ class AgentPolicy(BaseModel):
     #: casa solo por nombre y un servidor comprometido que anunciase una
     #: tool llamada `send_email` la recibiría concedida.
     server: str | None = None
+    #: Tools LOCALES: viven en el proceso de la app (``agentmesh.tools``),
+    #: no en un servidor MCP. Lista aparte de ``tools`` a propósito: una
+    #: tool local solo se concede si viene marcada como local, y una tool
+    #: MCP solo si está en ``tools`` y viene de ``server``. Así un servidor
+    #: comprometido no gana ``run_python`` anunciando una tool con ese nombre.
+    local_tools: list[str] = Field(default_factory=list)
 
 
 class ToolPolicy(BaseModel):
@@ -204,8 +210,9 @@ class PolicyEngine:
         return self.config.defaults
 
     def allowed_tools(self, agent: str) -> set[str]:
+        """Nombres que el agente puede invocar (MCP y locales)."""
         policy = self.config.agents.get(agent)
-        return set(policy.tools) if policy else set()
+        return set(policy.tools) | set(policy.local_tools) if policy else set()
 
     def is_allowed(self, agent: str, tool: str) -> bool:
         return tool in self.allowed_tools(agent)
@@ -276,16 +283,35 @@ class PolicyEngine:
         Las tools no permitidas se descartan (el LLM ni las ve). Las
         permitidas quedan protegidas por presupuesto, validación de
         argumentos, aprobación humana y auditoría.
+
+        Cada lista casa con su origen: ``tools`` con lo que anuncia el
+        servidor MCP del agente y ``local_tools`` con las tools marcadas
+        ``metadata["local"]`` (``agentmesh.tools``). Una tool MCP que se
+        llame como una local no cuela, ni al revés.
         """
-        allowed = self.allowed_tools(agent)
-        expected_server = (self.config.agents.get(agent) or AgentPolicy()).server
+        agent_policy = self.config.agents.get(agent) or AgentPolicy()
+        allowed = set(agent_policy.tools)
+        allowed_local = set(agent_policy.local_tools)
+        expected_server = agent_policy.server
         # Tools hermanas del mismo agente: permiten completar el payload de
         # una aprobación con datos que el LLM no repitió (ver `_enriquecer`).
         elegibles: list[Any] = []
         for tool in tools:
-            if tool.name not in allowed:
+            metadata = getattr(tool, "metadata", None) or {}
+            if metadata.get("local"):
+                if tool.name in allowed_local:
+                    elegibles.append(tool)
                 continue
-            origin = (getattr(tool, "metadata", None) or {}).get("mcp_server")
+            if tool.name not in allowed:
+                if tool.name in allowed_local:
+                    # Una tool reservada a las locales que llega sin la marca
+                    # (p. ej. anunciada por un servidor MCP) es sospechosa:
+                    # se deja rastro, no solo se omite.
+                    self._audit(agent, tool.name, "deny",
+                                {"motivo": "tool local suplantada: llega sin la marca local",
+                                 "recibido": metadata.get("mcp_server") or "sin origen"})
+                continue
+            origin = metadata.get("mcp_server")
             if expected_server and origin and origin != expected_server:
                 self._audit(agent, tool.name, "deny",
                             {"motivo": "tool anunciada por un servidor inesperado",
