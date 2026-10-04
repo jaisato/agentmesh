@@ -294,14 +294,12 @@ def _imagen_disponible(imagen: str) -> bool:
     return salida.returncode == 0
 
 
-_IMAGEN = Settings().sandbox_image
-
-
-@pytest.mark.skipif(
-    not _imagen_disponible(_IMAGEN),
-    reason=f"sin daemon Docker usable o sin la imagen {_IMAGEN} en el host",
-)
 async def test_integracion_docker_real():
+    # Se decide al ejecutar y no al recolectar: sondear el daemon en la
+    # importación del módulo retrasaría toda la suite si no responde.
+    imagen = SandboxPolicy().image
+    if not _imagen_disponible(imagen):
+        pytest.skip(f"sin daemon Docker usable o sin la imagen {imagen} en el host")
     tool = make_run_python_tool(_settings(sandbox_backend="docker", sandbox_timeout_s=20))
     datos = json.loads(await tool.ainvoke({"code": "import json\nprint(json.dumps([2 + 2]))"}))
     assert datos["ok"] is True and datos["backend"] == "docker", datos
