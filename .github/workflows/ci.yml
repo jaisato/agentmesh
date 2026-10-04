@@ -1,4 +1,9 @@
-# CI: lint + tests de la raíz y de cada servidor MCP (sin red/GPU)
+# CI: la parte Python de la raíz (ruff, pytest con cobertura, pip-audit y el
+# build de validación de la imagen de la app) la ejecuta el workflow
+# reutilizable de jaisato/.github. Aquí quedan solo los checks propios de este
+# repositorio: los tests de cada servidor MCP, las dos evaluaciones
+# deterministas, la validación de workflows y ficheros compose, y el build de
+# las cuatro imágenes MCP. Todo sin red ni GPU.
 name: ci
 
 on:
@@ -16,102 +21,121 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  lint:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-      - run: pip install ruff==0.16.1
-      - run: ruff check .
+  python:
+    name: Python
+    uses: jaisato/.github/.github/workflows/python-ci.yml@main
+    with:
+      python-versions: '["3.12"]'
+      # `ruff format --check` no pasa todavía (36 ficheros) y el CI anterior
+      # tampoco lo ejecutaba: activarlo exige reformatear antes src/ y tests/
+      # en un PR aparte. mypy sigue sin ejecutarse, como hasta ahora.
+      ruff-format: false
+      coverage-min: 85
+      coverage-source: agentmesh
+      extra-test-args: -v
+      # Informativo (pip-audit-strict=false): una CVE nueva en una dependencia
+      # transitiva no debe bloquear un PR que no la introduce, pero sí verse.
+      run-pip-audit: true
+      docker-build: true
+      docker-context: .
+      dockerfile: docker/Dockerfile.app
 
-  test-root:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: pip
-      - run: pip install -e ".[dev]"
-      - run: pytest -v --cov=agentmesh --cov-report=term-missing --cov-fail-under=85
-
+  # Cada servidor MCP es un mini-proyecto con sus propias dependencias: se
+  # instala y prueba aislado, como hace `make test-mcp`.
   test-mcp:
+    name: Tests mcp-${{ matrix.server }}
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
         server: [publicdata, docs, email, code]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
           cache: pip
-      - run: pip install -e "./mcp-servers/${{ matrix.server }}[dev]"
-      - run: pytest mcp-servers/${{ matrix.server }}/tests -v
+          cache-dependency-path: mcp-servers/${{ matrix.server }}/pyproject.toml
 
-  # El eval de ataques es determinista y tarda ~1 s: corriéndolo solo de
-  # noche, una regresión en input_filter.py o en policies.yaml se mergeaba
-  # en verde y se descubría al día siguiente.
-  attack-eval:
+      - name: Instalar y probar el servidor
+        env:
+          SERVER: ${{ matrix.server }}
+        run: |
+          pip install -e "./mcp-servers/${SERVER}[dev]"
+          pytest "mcp-servers/${SERVER}/tests" -v
+
+  # Las dos evaluaciones deterministas. El eval de ataques tarda ~1 s:
+  # corriéndolo solo de noche, una regresión en input_filter.py o en
+  # policies.yaml se mergeaba en verde y se descubría al día siguiente. El
+  # smoke del router por reglas lo anuncia el README desde el principio.
+  evals:
+    name: Evals deterministas (ataques + router por reglas)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.12"
           cache: pip
+          cache-dependency-path: pyproject.toml
+
       - run: pip install -e "."
+
       - name: Ataques bloqueados al 100 % y cero falsos positivos
         run: python evals/run_attack_eval.py
 
-  # Smoke determinista del router, sin GPU ni proveedor externo. El README
-  # lo anuncia desde el principio pero no lo ejecutaba nadie.
-  tool-eval-rules:
+      - name: Selección de agente+tool con el router de reglas (gate 0.9)
+        run: python evals/run_tool_eval.py --router rules --min-accuracy 0.9
+
+  # Lo que el despliegue da por bueno sin ejecutarlo: los workflows (actionlint
+  # con shellcheck sobre cada `run:`) y los dos ficheros compose que el VPS
+  # combina. El secreto es de relleno (compose exige AM_APPROVAL_SECRET) y el
+  # `.env` vacío existe porque `env_file: .env` falla si no está.
+  repo-checks:
+    name: Workflows y ficheros compose
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.12"
-          cache: pip
-      - run: pip install -e "."
-      - run: python evals/run_tool_eval.py --router rules --min-accuracy 0.9
+          persist-credentials: false
 
-  # Un Dockerfile roto se descubría al publicar la release, no en el PR.
-  docker-build:
+      - name: Workflows (actionlint)
+        run: pipx run --spec 'actionlint-py==1.7.12.25' actionlint -no-color .github/workflows/*.yml
+
+      - name: Ficheros compose (local y producción)
+        env:
+          AM_APPROVAL_SECRET: ci-secreto-de-validacion-0123456789
+        run: |
+          : > .env
+          docker compose -f compose.yaml config -q
+          docker compose -f compose.yaml -f compose.prod.yaml config -q
+
+  # Un Dockerfile roto se descubría al publicar la release, no en el PR. La
+  # imagen de la app la construye el reutilizable (docker-build); las cuatro
+  # de los servidores MCP, aquí.
+  docker-mcp:
+    name: Build de validación mcp-${{ matrix.server }}
     runs-on: ubuntu-latest
     strategy:
+      fail-fast: false
       matrix:
-        include:
-          - { name: app, context: ., dockerfile: docker/Dockerfile.app }
-          - { name: mcp-publicdata, context: mcp-servers/publicdata, dockerfile: mcp-servers/publicdata/Dockerfile }
-          - { name: mcp-docs, context: mcp-servers/docs, dockerfile: mcp-servers/docs/Dockerfile }
-          - { name: mcp-email, context: mcp-servers/email, dockerfile: mcp-servers/email/Dockerfile }
-          - { name: mcp-code, context: mcp-servers/code, dockerfile: mcp-servers/code/Dockerfile }
+        server: [publicdata, docs, email, code]
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/build-push-action@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          context: ${{ matrix.context }}
-          file: ${{ matrix.dockerfile }}
-          push: false
-          cache-from: type=gha,scope=${{ matrix.name }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
+          persist-credentials: false
 
-  audit:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          python-version: "3.12"
-          cache: pip
-      - run: pip install -e "." pip-audit
-      - name: Vulnerabilidades conocidas en las dependencias
-        # Informativo: una CVE nueva en una dependencia transitiva no debe
-        # bloquear un PR que no la introduce, pero sí tiene que verse.
-        run: pip-audit --strict --progress-spinner off || true
+          context: mcp-servers/${{ matrix.server }}
+          push: false
+          cache-from: type=gha,scope=mcp-${{ matrix.server }}
+          cache-to: type=gha,mode=max,scope=mcp-${{ matrix.server }}

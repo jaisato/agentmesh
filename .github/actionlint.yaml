@@ -1,0 +1,4 @@
+# Etiquetas del runner self-hosted de evals.yml, para que actionlint no las
+# tome por un error (ver README > CI/CD y la variable RUN_LLM_EVALS).
+self-hosted-runner:
+  labels: [gpu]

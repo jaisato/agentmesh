@@ -1,0 +1,17 @@
+# Mantiene al día los SHA de las acciones ancladas en .github/workflows/*.yml
+# (Dependabot actualiza el SHA y el comentario con la versión a la vez). Las
+# dependencias Python siguen fijadas a mano en pyproject.toml.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+      day: monday
+      time: "06:00"
+      timezone: Europe/Madrid
+    commit-message:
+      prefix: "ci"
+    groups:
+      github-actions:
+        patterns: ["*"]
