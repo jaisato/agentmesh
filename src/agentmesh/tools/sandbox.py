@@ -130,11 +130,15 @@ BLOCKED_IMPORTS: frozenset[str] = frozenset({
 })
 
 #: Nombres cuyo mero uso se rechaza: ejecutan código, importan dinámicamente
-#: (saltándose la lista de imports), abren ficheros o alcanzan los builtins.
+#: (saltándose la lista de imports), abren ficheros, alcanzan los builtins,
+#: crean o mutan tipos por reflexión (``type``/``setattr``) o abren un fichero
+#: del host por la puerta de atrás de ``site`` (``credits``/``license``/
+#: ``copyright`` son instancias de ``_Printer`` con ``_Printer__filenames``).
 BLOCKED_NAMES: frozenset[str] = frozenset({
     "__import__", "__builtins__", "__loader__", "__spec__",
     "exec", "eval", "compile", "open", "input", "breakpoint",
-    "globals", "vars", "getattr",
+    "globals", "locals", "vars", "getattr", "setattr", "delattr", "type",
+    "credits", "license", "copyright", "help", "exit", "quit",
 })
 
 #: Atributos de las fugas clásicas (``().__class__.__bases__[0]
@@ -143,8 +147,12 @@ BLOCKED_NAMES: frozenset[str] = frozenset({
 #: aperturas de fichero que no pasan por ``open``.
 BLOCKED_ATTRS: frozenset[str] = frozenset({
     "__subclasses__", "__globals__", "__builtins__", "__code__", "__closure__",
-    "__loader__", "__spec__", "__bases__", "__mro__", "__class__", "__dict__",
-    "__getattribute__", "__reduce__", "__reduce_ex__", "__import__",
+    "__loader__", "__spec__", "__bases__", "__base__", "__mro__", "__class__",
+    "__class_getitem__", "__dict__", "__getattribute__", "__reduce__",
+    "__reduce_ex__", "__import__", "__func__", "__self__",
+    # ``'{0.__class__}'.format(())`` alcanza un atributo mágico vía la plantilla;
+    # f-strings y ``%`` siguen disponibles para formatear.
+    "format", "format_map",
     "f_globals", "f_locals", "f_back", "f_builtins", "f_code",
     "gi_frame", "cr_frame", "ag_frame", "tb_frame",
     "os", "_os", "sys", "_sys", "subprocess", "_subprocess", "builtins",
@@ -161,6 +169,17 @@ BLOCKED_STRINGS: frozenset[str] = frozenset(
     nombre for nombre in BLOCKED_ATTRS | BLOCKED_NAMES
     if nombre.startswith(("__", "f_", "gi_", "cr_", "ag_", "tb_"))
 )
+
+#: Cualquier dunder (``__x__``) dentro de una CADENA: alcanza un atributo
+#: mágico sin que el AST vea un ``ast.Attribute`` (plantillas de ``format``,
+#: ``getattr`` indirectos). Más amplio que ``BLOCKED_STRINGS`` a propósito: no
+#: hace falta enumerar cada dunder peligroso.
+_DUNDER_STRING_RE = re.compile(r"__\w+__")
+#: Atributo con name-mangling (``obj._Clase__privado``): la vía de
+#: ``credits._Printer__filenames`` para leer un fichero del host. Se aplica al
+#: NOMBRE del atributo (``ast.Attribute``), no a las cadenas, para no chocar con
+#: nombres de fichero legítimos como ``datos_v2``.
+_MANGLED_ATTR_RE = re.compile(r"_[A-Za-z]\w*__\w+")
 
 
 class SandboxError(Exception):
@@ -350,19 +369,28 @@ def validate_code(code: str, policy: SandboxPolicy | None = None) -> None:
                     _check_import(f"{node.module}.{nombre}", allowed, node.lineno)
         elif isinstance(node, ast.Name) and node.id in BLOCKED_NAMES:
             raise SandboxViolation(f"uso de '{node.id}' no permitido (línea {node.lineno})")
-        elif isinstance(node, ast.Attribute) and node.attr in BLOCKED_ATTRS:
-            raise SandboxViolation(
-                f"acceso al atributo '{node.attr}' no permitido (línea {node.lineno})"
-            )
-        elif (
-            isinstance(node, ast.Constant)
-            and isinstance(node.value, str)
-            and node.value.strip() in BLOCKED_STRINGS
-        ):
-            raise SandboxViolation(
-                f"la cadena '{node.value.strip()}' no está permitida: acceso dinámico a un "
-                f"atributo bloqueado (línea {node.lineno})"
-            )
+        elif isinstance(node, ast.Attribute):
+            if node.attr in BLOCKED_ATTRS:
+                raise SandboxViolation(
+                    f"acceso al atributo '{node.attr}' no permitido (línea {node.lineno})"
+                )
+            if _MANGLED_ATTR_RE.fullmatch(node.attr):
+                raise SandboxViolation(
+                    f"acceso al atributo con name-mangling '{node.attr}' no permitido "
+                    f"(línea {node.lineno})"
+                )
+        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
+            texto = node.value
+            if texto.strip() in BLOCKED_STRINGS:
+                raise SandboxViolation(
+                    f"la cadena '{texto.strip()}' no está permitida: acceso dinámico a un "
+                    f"atributo bloqueado (línea {node.lineno})"
+                )
+            if _DUNDER_STRING_RE.search(texto):
+                raise SandboxViolation(
+                    f"la cadena contiene un dunder ('__...__') no permitido: posible acceso "
+                    f"dinámico a un atributo mágico (línea {node.lineno})"
+                )
 
 
 # ----------------------------------------------------------------------
@@ -527,6 +555,18 @@ def _run_command(
 #: fragmento (sin los frames de este arranque). Soft y hard iguales: el
 #: código no puede volver a subir el límite.
 #:
+#: El fragmento del LLM se ejecuta con un ``__builtins__`` MÍNIMO CURADO (lista
+#: blanca de funciones/tipos puros y excepciones) en vez de con los builtins
+#: completos: sin él, ``exec(codigo, {})`` inyecta TODOS los builtins y deja al
+#: alcance ``open``, ``getattr``, ``type`` y los ``_Printer`` de ``site``
+#: (``credits``/``license``/``copyright``), cuyo ``_Printer__filenames`` lee un
+#: fichero arbitrario del host. Los imports pasan por un ``__import__``
+#: restringido que aplica la misma política que ``validate_code`` (allowlist y
+#: lista negra). Es defensa en profundidad: vale aunque el fragmento se saltara
+#: la validación estática previa. NO sustituye al contenedor (no frena el
+#: recorrido de atributos ``().__class__...``, que solo ataja el AST o aísla
+#: Docker).
+#:
 #: El timeout se arma AQUÍ con ``alarm`` y no solo desde fuera: en el
 #: contenedor el intérprete es PID 1 y, sin un handler instalado, el
 #: kernel ni siquiera le entrega la señal; con él, el proceso termina solo
@@ -534,11 +574,17 @@ def _run_command(
 #: pasado el margen de arranque. ``RLIMIT_CPU`` va un segundo por detrás
 #: como red para los bucles en C que no dejan correr al handler.
 #:
-#: Este código es nuestro y no pasa por ``validate_code``: el fragmento
-#: del LLM corre en un diccionario de globals aparte y no alcanza nada de
-#: lo definido aquí.
-_BOOTSTRAP = """\
+#: ``RLIMIT_NPROC`` limita procesos POR UID: en el backend ``subprocess`` ese
+#: UID es el de la app, así que es un tope compartido (lo impone de verdad el
+#: ``--pids-limit`` del contenedor); se deja como defensa best-effort. Este
+#: código es nuestro y no pasa por ``validate_code``: el fragmento del LLM
+#: corre en un diccionario de globals aparte y no alcanza nada de lo de aquí.
+#:
+#: Dividido en cabecera (valores de la política, interpolados) y cuerpo
+#: (estático, con llaves reales) para no escapar cada ``{`` de los literales.
+_BOOTSTRAP_BODY = r'''
 import os, signal, sys
+
 def _limites(mem, cpu, pids, fsize):
     try:
         import resource
@@ -554,37 +600,100 @@ def _limites(mem, cpu, pids, fsize):
             resource.setrlimit(limite, (valor, valor))
         except (ValueError, OSError):
             pass
+
 def _expira(*_):
     try:
         sys.stdout.flush()
     finally:
-        os._exit({exit_timeout})
-_limites({mem}, {cpu}, {pids}, {fsize})
+        os._exit(_EXIT_TIMEOUT)
+
+def _prefijos(modulo):
+    partes = modulo.split(".")
+    return [".".join(partes[: i + 1]) for i in range(len(partes))]
+
+def _verifica_import(modulo):
+    pref = _prefijos(modulo)
+    if any(p in _BLOCKED for p in pref):
+        raise ImportError("import bloqueado en el sandbox: " + modulo)
+    if _ALLOWED is not None and not any(p in _ALLOWED for p in pref):
+        raise ImportError("import no permitido en el sandbox: " + modulo)
+
+_real_import = __import__
+
+def _import_guardado(name, globals=None, locals=None, fromlist=(), level=0):
+    # Misma política que validate_code: sin relativos y con allowlist/lista
+    # negra, comprobando ``paquete.sub`` en los ``from x import y``.
+    if level != 0:
+        raise ImportError("import relativo no permitido en el sandbox")
+    if fromlist:
+        for pieza in fromlist:
+            _verifica_import(name if pieza == "*" else name + "." + pieza)
+    else:
+        _verifica_import(name)
+    return _real_import(name, globals, locals, fromlist, level)
+
+# Lista blanca de builtins puros. SIN open/getattr/setattr/delattr/type/vars/
+# globals/locals/compile/exec/eval/input/help/credits/license/copyright/exit/
+# quit/breakpoint/memoryview; __import__ va restringido.
+_SEGUROS = (
+    "abs", "all", "any", "ascii", "bin", "bool", "bytearray", "bytes",
+    "callable", "chr", "classmethod", "complex", "dict", "divmod", "enumerate",
+    "filter", "float", "format", "frozenset", "hash", "hex", "int", "isinstance",
+    "issubclass", "iter", "len", "list", "map", "max", "min", "next", "object",
+    "oct", "ord", "pow", "print", "property", "range", "repr", "reversed",
+    "round", "set", "slice", "sorted", "staticmethod", "str", "sum", "super",
+    "tuple", "zip",
+)
+import builtins as _b
+# __build_class__ es imprescindible para que ``class ...:`` funcione.
+_CURADOS = {"__build_class__": _b.__build_class__, "__import__": _import_guardado}
+for _n in _SEGUROS:
+    _obj = getattr(_b, _n, None)
+    if _obj is not None:
+        _CURADOS[_n] = _obj
+# Todas las excepciones/avisos estándar, para que el código pueda capturarlas.
+for _n in dir(_b):
+    _obj = getattr(_b, _n)
+    if isinstance(_obj, type) and issubclass(_obj, BaseException):
+        _CURADOS[_n] = _obj
+for _k, _v in (("True", True), ("False", False), ("None", None),
+               ("NotImplemented", NotImplemented), ("Ellipsis", Ellipsis),
+               ("__debug__", __debug__)):
+    _CURADOS[_k] = _v
+
+_limites(_MEM, _CPU, _PIDS, _FSIZE)
 if hasattr(signal, "alarm"):
     signal.signal(signal.SIGALRM, _expira)
-    signal.alarm({alarm})
+    signal.alarm(_ALARM)
 _codigo = compile(sys.stdin.read(), "<sandbox>", "exec")
 try:
-    exec(_codigo, {{"__name__": "__main__"}})
+    exec(_codigo, {"__name__": "__main__", "__builtins__": _CURADOS})
 except SystemExit:
     raise
 except BaseException as _exc:
     import traceback
     traceback.print_exception(type(_exc), _exc, _exc.__traceback__.tb_next)
     raise SystemExit(1)
-"""
+'''
 
 
 def _bootstrap(policy: SandboxPolicy) -> str:
     alarma = max(1, math.ceil(policy.timeout_s))
-    return _BOOTSTRAP.format(
-        mem=policy.memory_mb * 1024 * 1024,
-        cpu=alarma + 1,
-        pids=policy.pids,
-        fsize=MAX_FILE_MB * 1024 * 1024,
-        alarm=alarma,
-        exit_timeout=EXIT_TIMEOUT,
+    allowed = (
+        "None" if policy.allowed_imports is None
+        else f"frozenset({sorted(policy.allowed_imports)!r})"
     )
+    cabecera = (
+        f"_MEM = {policy.memory_mb * 1024 * 1024}\n"
+        f"_CPU = {alarma + 1}\n"
+        f"_PIDS = {policy.pids}\n"
+        f"_FSIZE = {MAX_FILE_MB * 1024 * 1024}\n"
+        f"_ALARM = {alarma}\n"
+        f"_EXIT_TIMEOUT = {EXIT_TIMEOUT}\n"
+        f"_ALLOWED = {allowed}\n"
+        f"_BLOCKED = frozenset({sorted(BLOCKED_IMPORTS)!r})\n"
+    )
+    return cabecera + _BOOTSTRAP_BODY
 
 
 def docker_available(binary: str = "docker", timeout_s: float = 10.0) -> bool:
@@ -638,10 +747,13 @@ class SandboxRunner:
 
     # -- backend ---------------------------------------------------------
     def resolve_backend(self) -> str:
-        """``docker``, ``subprocess`` o ``unavailable`` (docker exigido y ausente).
+        """``docker``, ``subprocess`` o ``unavailable`` (sin Docker usable).
 
-        Se decide una vez por proceso: sondear el daemon en cada llamada
-        costaría más que la propia ejecución.
+        Falla cerrado: ``auto`` SIN Docker devuelve ``unavailable`` (no degrada
+        a ``subprocess``, que no aísla del host). El backend ``subprocess`` solo
+        se usa si se pide EXPLÍCITAMENTE con ``AM_SANDBOX_BACKEND=subprocess``,
+        avisando de que no aísla. Se decide una vez por proceso: sondear el
+        daemon en cada llamada costaría más que la propia ejecución.
         """
         if self._backend is not None:
             return self._backend
@@ -649,8 +761,9 @@ class SandboxRunner:
         if pedido == "subprocess":
             self._backend = "subprocess"
             logger.warning(
-                "Sandbox con backend subprocess: aislamiento reducido "
-                "(comparte usuario y sistema de ficheros con la app)."
+                "Sandbox con backend subprocess: aislamiento reducido, NO aísla del host "
+                "(comparte usuario y sistema de ficheros con la app). Solo para desarrollo; "
+                "en producción usa Docker."
             )
         elif pedido == "docker":
             self._backend = "docker" if self._docker_probe() else "unavailable"
@@ -659,14 +772,15 @@ class SandboxRunner:
                     "AM_SANDBOX_BACKEND=docker pero el daemon no responde: "
                     "run_python devolverá error en vez de degradar."
                 )
-        elif self._docker_probe():
+        elif self._docker_probe():  # auto
             self._backend = "docker"
-        else:
-            self._backend = "subprocess"
-            logger.warning(
-                "Sandbox: Docker no disponible, se usa el backend subprocess "
-                "(aislamiento reducido). Instala Docker o fija "
-                "AM_SANDBOX_BACKEND=docker para no degradar."
+        else:  # auto sin Docker: falla cerrado, NO degrada a subprocess
+            self._backend = "unavailable"
+            logger.error(
+                "Sandbox: AM_SANDBOX_BACKEND=auto y Docker no responde: run_python devolverá "
+                "error (no degrada a subprocess, que no aísla del host). Instala Docker, fija "
+                "AM_SANDBOX_BACKEND=docker, o AM_SANDBOX_BACKEND=subprocess si aceptas ejecutar "
+                "sin aislamiento (solo desarrollo)."
             )
         logger.info("Sandbox listo: backend=%s %s", self._backend, self.policy.describe())
         return self._backend
@@ -682,8 +796,9 @@ class SandboxRunner:
         backend = self.resolve_backend()
         if backend == "unavailable":
             return SandboxResult.failure(
-                "el sandbox exige Docker (AM_SANDBOX_BACKEND=docker) y el daemon no responde; "
-                "no se ejecuta nada sin aislamiento",
+                "el sandbox exige Docker y el daemon no responde; no se ejecuta nada sin "
+                "aislamiento (fija AM_SANDBOX_BACKEND=subprocess para ejecutar sin aislar, "
+                "solo en desarrollo)",
             )
         try:
             salida = self._run_docker(code) if backend == "docker" else self._run_subprocess(code)

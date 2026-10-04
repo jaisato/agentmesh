@@ -144,8 +144,9 @@ def test_parse_allowed_imports():
         "import urllib.parse\nprint(urllib.parse.quote('a b'))",
         "from urllib import parse\nprint(parse.quote('a'))",
         "from __future__ import annotations\nprint(1)",
-        "x = {'__name__': 1}\nprint(x)",
-        "class A:\n    def m(self):\n        return type(self).__name__\nprint(A().m())",
+        "d = {'clave': 1, 'otra': 2}\nprint(sum(d.values()))",
+        "class A:\n    def m(self):\n        return 'A'\nprint(A().m())",
+        "print(f'{2 + 2} y {len(\"abc\")}')",  # f-strings (no .format)
         "print('hola'.upper())",
     ],
 )
@@ -191,6 +192,32 @@ def test_codigo_legitimo_pasa(codigo):
         ("import operator\noperator.attrgetter('__class__')(1)", "'__class__'"),
         ("x = ' __subclasses__ '", "'__subclasses__'"),
         ("x = 'f_globals'", "'f_globals'"),
+        # Builtins de reflexión y de site (BLOCKED_NAMES nuevos).
+        ("type('X', (object,), {})", "'type'"),
+        ("setattr(o, 'a', 1)", "'setattr'"),
+        ("delattr(o, 'a')", "'delattr'"),
+        ("locals()", "'locals'"),
+        ("credits", "'credits'"),
+        ("license()", "'license'"),
+        ("copyright", "'copyright'"),
+        ("help(str)", "'help'"),
+        ("exit()", "'exit'"),
+        ("quit()", "'quit'"),
+        # Atributos nuevos de las fugas por tipos/métodos.
+        ("int.__base__", "'__base__'"),
+        ("list.__class_getitem__", "'__class_getitem__'"),
+        ("f.__func__", "'__func__'"),
+        ("m.__self__", "'__self__'"),
+        # .format / .format_map: '{0.__class__}'.format(()) alcanza un atributo.
+        ("'{0.__class__}'.format(())", "'format'"),
+        ("'{}'.format_map({})", "'format_map'"),
+        # Name-mangling: credits._Printer__filenames (lee un fichero del host).
+        ("credits._Printer__filenames", "name-mangling"),
+        ("obj._Clase__secreto", "name-mangling"),
+        # Dunders dentro de cadenas que no estaban en la lista exacta.
+        ("x = '__sizeof__'", "dunder"),
+        ("x = '{0.__class__}'", "dunder"),
+        ("x = 'fuga __mro__ fuga'", "dunder"),
     ],
 )
 def test_codigo_peligroso_se_rechaza_antes_de_ejecutar(codigo, motivo):
@@ -376,6 +403,85 @@ async def test_arun_no_bloquea_el_event_loop():
 
 
 # ----------------------------------------------------------------------
+# Defensa en profundidad del arranque: __builtins__ mínimo curado
+#
+# Se ejecuta SALTÁNDOSE validate_code a propósito (igual que el test de
+# integración docker usa ``_run_docker`` directo): demuestra que, aunque un
+# vector burlara la validación estática, el arranque no da acceso. El fichero
+# marcador es benigno y su contenido NUNCA se imprime: se compara con assert.
+# ----------------------------------------------------------------------
+_TOKEN = "MARCADOR-BENIGNO-no-debe-filtrarse"
+
+
+def _ejecuta_sin_validar(code: str, **overrides) -> SandboxResult:
+    runner = _subprocess_runner(**overrides)
+    return runner._to_result(runner._run_subprocess(code), "subprocess", 0.0)
+
+
+def _marcador(tmp_path) -> str:
+    ruta = tmp_path / "marcador.txt"
+    ruta.write_text(_TOKEN, encoding="utf-8")
+    return str(ruta)
+
+
+def test_el_arranque_ejecuta_codigo_legitimo_con_builtins_curados():
+    res = _ejecuta_sin_validar(
+        "import json\nclass A:\n    def m(self):\n        return 7\n"
+        "print(json.dumps([len('abc'), sum([1, 2]), A().m()]))\n"
+    )
+    assert res.ok and res.stdout.strip() == "[3, 3, 7]", (res.stdout, res.stderr)
+
+
+def test_el_arranque_sigue_permitiendo_los_imports_de_la_allowlist():
+    res = _ejecuta_sin_validar("import math\nprint(round(math.pi, 2))")
+    assert res.ok and res.stdout.strip() == "3.14", (res.stdout, res.stderr)
+
+
+@pytest.mark.parametrize("nombre", [
+    "open", "getattr", "setattr", "delattr", "type", "vars", "globals", "locals",
+    "eval", "exec", "compile", "input", "breakpoint", "memoryview",
+    "help", "exit", "quit", "credits", "license", "copyright",
+])
+def test_builtin_peligroso_ausente_del_arranque(nombre):
+    res = _ejecuta_sin_validar(
+        f"try:\n    {nombre}\n    print('PRESENTE')\nexcept NameError:\n    print('AUSENTE')\n"
+    )
+    assert res.stdout.strip() == "AUSENTE", (nombre, res.stdout, res.stderr)
+
+
+def test_el_arranque_no_abre_ficheros_aunque_se_salte_la_validacion(tmp_path):
+    ruta = _marcador(tmp_path)
+    res = _ejecuta_sin_validar(
+        f"try:\n    print('LEAK', open({ruta!r}).read())\nexcept Exception:\n    print('SAFE')\n"
+    )
+    assert res.stdout.strip() == "SAFE"
+    assert _TOKEN not in res.stdout and "LEAK" not in res.stdout
+
+
+@pytest.mark.parametrize("printer", ["credits", "license", "copyright"])
+def test_el_printer_de_site_no_lee_ficheros_del_host(printer, tmp_path):
+    """Vector ``_Printer__filenames``: sin ``credits``/``license``/``copyright``
+    en los builtins curados, reasignar sus ficheros y llamarlos no filtra nada.
+    """
+    ruta = _marcador(tmp_path)
+    res = _ejecuta_sin_validar(
+        f"try:\n    {printer}._Printer__filenames=[{ruta!r}]\n"
+        f"    {printer}._Printer__data=None\n    {printer}()\n    print('LEAK')\n"
+        f"except Exception:\n    print('SAFE')\n"
+    )
+    assert res.stdout.strip() == "SAFE"
+    assert _TOKEN not in res.stdout and "LEAK" not in res.stdout
+
+
+@pytest.mark.parametrize("vector", ["import os", "import socket", "__import__('os')"])
+def test_el_arranque_bloquea_los_imports_peligrosos(vector):
+    res = _ejecuta_sin_validar(
+        f"try:\n    {vector}\n    print('LEAK')\nexcept ImportError:\n    print('SAFE')\n"
+    )
+    assert res.stdout.strip() == "SAFE", (vector, res.stdout, res.stderr)
+
+
+# ----------------------------------------------------------------------
 # Backend docker (lanzador simulado)
 # ----------------------------------------------------------------------
 class _DockerFalso:
@@ -439,9 +545,13 @@ def test_docker_el_arranque_arma_la_alarma_y_los_limites(monkeypatch):
     runner, falso = _docker_runner(monkeypatch, timeout_s=2.5, memory_mb=128, pids=8)
     runner.run("print(1)")
     arranque = falso.llamadas[0]["argv"][-1]
-    assert "signal.alarm(3)" in arranque
-    assert f"_limites({128 * 1024 * 1024}, 4, 8," in arranque
-    assert f"os._exit({EXIT_TIMEOUT})" in arranque
+    # Los valores de la política viajan en la cabecera; el cuerpo los usa.
+    assert f"_MEM = {128 * 1024 * 1024}\n" in arranque
+    assert "_CPU = 4\n" in arranque and "_PIDS = 8\n" in arranque
+    assert "_ALARM = 3\n" in arranque and f"_EXIT_TIMEOUT = {EXIT_TIMEOUT}\n" in arranque
+    assert "signal.alarm(_ALARM)" in arranque
+    assert "_limites(_MEM, _CPU, _PIDS, _FSIZE)" in arranque
+    assert "os._exit(_EXIT_TIMEOUT)" in arranque
 
 
 def test_docker_timeout_destruye_el_contenedor_aparte(monkeypatch):
@@ -519,11 +629,23 @@ def test_auto_usa_docker_si_responde(monkeypatch):
     assert falso.llamadas[0]["argv"][:2] == ["docker", "run"]
 
 
-def test_auto_degrada_a_subprocess_avisando(monkeypatch, caplog):
-    runner, _ = _docker_runner(monkeypatch, backend="auto", probe=False)
+def test_auto_sin_docker_falla_cerrado_no_degrada(monkeypatch, caplog):
+    """``auto`` sin Docker NO cae a subprocess: falla cerrado (unavailable)."""
+    runner, falso = _docker_runner(monkeypatch, backend="auto", probe=False)
+    with caplog.at_level("ERROR"):
+        assert runner.resolve_backend() == "unavailable"
+        result = runner.run("print(1)")
+    assert not result.ok and "aislamiento" in result.error
+    assert falso.llamadas == [], "sin aislamiento no se ejecuta nada"
+    assert any("no degrada a subprocess" in r.message for r in caplog.records)
+
+
+def test_subprocess_explicito_avisa_de_que_no_aisla(monkeypatch, caplog):
+    """El backend subprocess solo se usa si se pide a mano, y avisando."""
+    runner = _subprocess_runner()
     with caplog.at_level("WARNING"):
         assert runner.resolve_backend() == "subprocess"
-    assert any("Docker no disponible" in r.message for r in caplog.records)
+    assert any("NO aísla del host" in r.message for r in caplog.records)
 
 
 def test_docker_available_sin_cli_ni_daemon(monkeypatch, tmp_path):

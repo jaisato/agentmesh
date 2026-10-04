@@ -80,9 +80,11 @@ class Settings(BaseSettings):
     #: Además de esta llave, la tool tiene que estar en ``local_tools`` del
     #: agente en ``policies.yaml``.
     sandbox_enabled: bool = False
-    #: ``auto`` usa Docker si el CLI responde y, si no, el subprocess
-    #: restringido (avisando); ``docker`` y ``subprocess`` lo fuerzan.
-    #: Con ``docker`` y sin daemon no se degrada: la tool devuelve error.
+    #: ``auto`` usa Docker si el CLI responde y, si no, FALLA CERRADO: la tool
+    #: devuelve error (NO degrada a subprocess, que no aísla del host). El
+    #: backend ``subprocess`` solo se usa pidiéndolo a mano
+    #: (``AM_SANDBOX_BACKEND=subprocess``) y avisando; ``docker`` lo fuerza y
+    #: tampoco degrada si el daemon no responde.
     sandbox_backend: str = "auto"
     #: Imagen del contenedor efímero (solo stdlib: no hay red para instalar).
     sandbox_image: str = "python:3.12-slim"
