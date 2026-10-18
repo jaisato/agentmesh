@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Servidor MCP de datos públicos (Open-Meteo, REE, AEMET)"
 requires-python = ">=3.12"
 dependencies = [
-    "mcp==1.29.0",
+    "mcp==1.30.0",
     "httpx==0.28.1",
 ]
 
