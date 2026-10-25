@@ -103,6 +103,27 @@ class _HTMLTextExtractor(html.parser.HTMLParser):
         return "\n".join(self._chunks)
 
 
+#: Intentos de nombre libre para la salida antes de rendirse.
+MAX_TARGET_ATTEMPTS = 100
+
+
+def _free_target(source: Path, formato: str) -> Path | None:
+    """Primera ruta de salida libre: ``x.fmt``, ``x-convertido.fmt``, ``x-convertido-2.fmt``...
+
+    Nunca pisar en silencio: el workdir se comparte con el contenedor de la
+    app y el original podría ser el único ejemplar. Con un solo nombre de
+    respaldo, la tercera conversión del mismo fichero sobrescribía la
+    segunda. Un symlink (aunque esté roto, ``exists()`` es falso) también
+    cuenta como ocupado: pandoc escribiría a través de él, fuera del workdir.
+    """
+    for intento in range(MAX_TARGET_ATTEMPTS):
+        sufijo = "" if intento == 0 else "-convertido" if intento == 1 else f"-convertido-{intento}"
+        target = source.with_name(f"{source.stem}{sufijo}.{formato}")
+        if not target.exists() and not target.is_symlink():
+            return target
+    return None
+
+
 def convert_document(path_in: str, formato_destino: str) -> dict[str, Any]:
     """Convierte un documento al formato destino (md, html, docx, pdf...).
 
@@ -124,10 +145,9 @@ def convert_document(path_in: str, formato_destino: str) -> dict[str, Any]:
     target = source.with_suffix(f".{formato}")
     if target == source:
         return {"error": f"el fichero ya está en formato '{formato}'"}
-    if target.exists():
-        # Nunca pisar en silencio: el workdir se comparte con el contenedor
-        # de la app y el original podría ser el único ejemplar.
-        target = target.with_name(f"{source.stem}-convertido.{formato}")
+    target = _free_target(source, formato)
+    if target is None:
+        return {"error": f"demasiadas conversiones previas de '{source.name}' a '{formato}'"}
     pandoc_format = {"md": "markdown", "txt": "plain"}.get(formato, formato)
     try:
         try:
