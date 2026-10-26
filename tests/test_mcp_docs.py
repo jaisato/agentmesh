@@ -113,3 +113,25 @@ def test_convert_document_pasa_sandbox_a_pypandoc(tmp_path, monkeypatch):
     result = server.convert_document("informe.md", "docx")
     assert result["path_out"].endswith("informe.docx")
     assert llamadas == [{"to": "docx", "extra_args": ["--sandbox"]}]
+
+
+def test_convert_document_nunca_pisa_conversiones_previas_ni_symlinks(tmp_path, monkeypatch):
+    server = _server(tmp_path, monkeypatch)
+    (tmp_path / "informe.md").write_text("# Informe", encoding="utf-8")
+    (tmp_path / "informe.html").write_text("original", encoding="utf-8")
+    (tmp_path / "informe-convertido.html").write_text("segunda", encoding="utf-8")
+    fuera = tmp_path.parent / f"{tmp_path.name}-fuera.html"
+    (tmp_path / "informe-convertido-2.html").symlink_to(fuera)  # roto: exists() es False
+
+    def fake_run(cmd, **kwargs):
+        with open(cmd[cmd.index("-o") + 1], "w", encoding="utf-8") as fh:
+            fh.write("nueva")
+        return subprocess.CompletedProcess(cmd, 0, b"", b"")
+
+    monkeypatch.setattr(server.shutil, "which", lambda name: "/usr/bin/pandoc")
+    monkeypatch.setattr(server.subprocess, "run", fake_run)
+    result = server.convert_document("informe.md", "html")
+    assert result["path_out"].endswith("informe-convertido-3.html")
+    assert (tmp_path / "informe.html").read_text(encoding="utf-8") == "original"
+    assert (tmp_path / "informe-convertido.html").read_text(encoding="utf-8") == "segunda"
+    assert not fuera.exists()
