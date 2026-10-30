@@ -1,12 +1,17 @@
 # Eval con LLM real y quality gate: selección de agente+tool >= 0.9 en un
 # runner self-hosted con GPU. El eval de ataques, por ser determinista y
 # de un segundo, corre en `ci.yml` en cada PR y no aquí.
+#
+# Solo bajo demanda: la política de Actions de los repos privados es «rama
+# principal y PR, sin nightlies», y mientras no exista el runner con GPU
+# (variable RUN_LLM_EVALS) el cron diario solo dejaba un run omitido cada
+# noche. Cuando haya runner, se puede volver a programar añadiendo:
+#   schedule:
+#     - cron: "0 3 * * *"   # 03:00 UTC
 name: evals
 
 on:
   workflow_dispatch:
-  schedule:
-    - cron: "0 3 * * *"   # nightly 03:00 UTC
 
 permissions:
   contents: read
