@@ -147,3 +147,35 @@ async def test_aemet_error_no_filtra_la_api_key(monkeypatch):
     )
     result = await server.get_aemet_warnings("61")
     assert "clave-super-secreta" not in str(result)
+
+
+class _CuerpoSinFin(httpx.AsyncByteStream):
+    """Cuerpo ``chunked`` (sin Content-Length) que no deja de enviar datos."""
+
+    def __init__(self) -> None:
+        self.enviados = 0
+
+    async def __aiter__(self):
+        while True:
+            self.enviados += 64 * 1024
+            yield b" " * (64 * 1024)
+
+
+@respx.mock
+async def test_respuesta_gigante_se_corta_mientras_se_lee(monkeypatch):
+    """El tope se comprobaba con el cuerpo ya cargado entero en memoria."""
+    server = _server(monkeypatch)
+    monkeypatch.setattr(server, "MAX_RESPONSE_BYTES", 256 * 1024)
+
+    cuerpo = _CuerpoSinFin()
+    respx.get(server.OPEN_METEO_GEO).mock(return_value=httpx.Response(200, stream=cuerpo))
+    result = await server.geocode_city("Madrid")
+    assert "error" in result
+    assert cuerpo.enviados <= 256 * 1024 + 64 * 1024  # dejó de leer al pasar el tope
+
+    # Con Content-Length excesivo ni siquiera se lee el cuerpo.
+    respx.get(server.OPEN_METEO_FORECAST).mock(
+        return_value=httpx.Response(200, content=b"{}" * (200 * 1024))
+    )
+    result = await server.get_weather_forecast(40.4, -3.7)
+    assert "error" in result

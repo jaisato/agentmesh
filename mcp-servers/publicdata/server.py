@@ -15,6 +15,7 @@ Los tests importan estas funciones directamente (no levantan servidor).
 
 from __future__ import annotations
 
+import json
 import os
 import re
 from datetime import date as date_cls
@@ -49,13 +50,26 @@ def _http() -> httpx.AsyncClient:
 
 
 async def _get_json(url: str, params: dict[str, Any]) -> Any:
-    response = await _http().get(url, params=params)
-    response.raise_for_status()
-    if len(response.content) > MAX_RESPONSE_BYTES:
-        raise httpx.HTTPError(
-            f"respuesta de {url} demasiado grande ({len(response.content)} bytes)"
-        )
-    return response.json()
+    """GET + JSON con el cuerpo acotado a ``MAX_RESPONSE_BYTES`` MIENTRAS se lee.
+
+    Comprobar ``len(response.content)`` tras un ``get()`` normal no acota
+    nada: para entonces httpx ya ha cargado el cuerpo entero en memoria. Aquí
+    se corta por ``Content-Length`` antes de leer y, si no viene (``chunked``)
+    o miente, en cuanto lo recibido pasa del tope.
+    """
+    async with _http().stream("GET", url, params=params) as response:
+        response.raise_for_status()
+        anunciado = response.headers.get("content-length", "")
+        if anunciado.isdecimal() and int(anunciado) > MAX_RESPONSE_BYTES:
+            raise httpx.HTTPError(f"respuesta demasiado grande ({anunciado} bytes)")
+        cuerpo = bytearray()
+        async for trozo in response.aiter_bytes():
+            cuerpo += trozo
+            if len(cuerpo) > MAX_RESPONSE_BYTES:
+                raise httpx.HTTPError(
+                    f"respuesta demasiado grande (más de {MAX_RESPONSE_BYTES} bytes)"
+                )
+    return json.loads(cuerpo)
 
 # Códigos de área de AEMET: 'esp' o el código numérico de la provincia.
 AEMET_AREA = re.compile(r"[A-Za-z]{2,4}|\d{2}")
