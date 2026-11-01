@@ -16,7 +16,11 @@ from typing import Any
 import httpx
 import streamlit as st
 
-from agentmesh.guardrails.audit import fetch_recent_audit_entries, format_audit_overview
+from agentmesh.guardrails.audit import (
+    audit_error_message,
+    fetch_recent_audit_entries,
+    format_audit_overview,
+)
 
 API_URL = os.getenv("AM_API_URL", "http://localhost:8030")
 #: Bearer opcional: vacío en la demo local, obligatorio en producción.
@@ -41,6 +45,26 @@ def api_post(path: str, payload: dict[str, Any] | None = None) -> Any:
     )
     response.raise_for_status()
     return response.json()
+
+
+@st.cache_data(ttl=60, show_spinner=False)
+def verificar_auditoria() -> dict[str, Any]:
+    """``/audit/verify`` recorre y re-firma la cadena entera (O(N)).
+
+    Cacheado 60 s: Streamlit re-ejecuta el script en cada interacción y la
+    verificación completa se lanzaba en cada rerun. El botón «Verificar
+    ahora» del panel vacía la caché.
+    """
+    return api_get("/audit/verify")
+
+
+def _detalle_http(exc: httpx.HTTPStatusError) -> str | None:
+    """``detail`` del error JSON de FastAPI, si lo hay."""
+    try:
+        detalle = exc.response.json().get("detail")
+    except ValueError:
+        return None
+    return detalle if isinstance(detalle, str) else None
 
 
 def iter_sse(message: str, thread_id: str | None):
@@ -214,14 +238,20 @@ with st.sidebar:
 
     st.divider()
     with st.expander("🔒 Auditoría HMAC", expanded=False):
+        # El motor solo registra allow, deny y error: `require_approval` es
+        # una propiedad de la política, nunca una decisión auditada.
         decision_filter = st.selectbox(
             "Filtrar por decisión",
-            options=["todas", "allow", "deny", "require_approval", "error"],
+            options=["todas", "allow", "deny", "error"],
             index=0,
             key="audit-decision-filter",
         )
+        if st.button("🔁 Verificar ahora", key="audit-verify-now", width="stretch"):
+            verificar_auditoria.clear()
         try:
-            verify_data = api_get("/audit/verify")
+            # Verificación completa cacheada (60 s); las últimas 20 filas
+            # llegan en una sola petición con `order=desc`.
+            verify_data = verificar_auditoria()
             audit_entries = fetch_recent_audit_entries(
                 api_get, decision=decision_filter, recent_limit=20
             )
@@ -234,8 +264,16 @@ with st.sidebar:
                 st.dataframe(overview["rows"], width="stretch", hide_index=True)
             else:
                 st.caption("Sin eventos de auditoría para este filtro.")
-        except httpx.HTTPError as exc:
-            st.warning(f"No se pudo consultar la auditoría ({exc}).")
+        except httpx.HTTPStatusError as exc:
+            # 503 = la API no sirve la auditoría sin AM_API_TOKEN: es una
+            # configuración, no una avería; se explica en vez de avisar.
+            mensaje = audit_error_message(exc.response.status_code, _detalle_http(exc))
+            if exc.response.status_code == 503:
+                st.info(mensaje)
+            else:
+                st.warning(mensaje)
+        except httpx.HTTPError:
+            st.warning(audit_error_message(None))
 
 
 # ----------------------------------------------------------------------
