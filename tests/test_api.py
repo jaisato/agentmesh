@@ -383,5 +383,14 @@ def test_audit_endpoints_listan_filtran_y_verifican_cadena(tmp_path):
             assert ver["total_entries"] == 2
             assert ver["head_hash"] == entries[-1]["hash"]
             assert ver["broken_at_id"] is None
+
+            # Corromper el primer registro mantiene total_entries y head_hash reales
+            audit._conn.execute("DROP TRIGGER audit_no_update")
+            audit._conn.execute("UPDATE audit SET detail = 'manipulado' WHERE id = 1")
+            ver_roto = client.get("/audit/verify", headers=headers).json()
+            assert ver_roto["valid"] is False
+            assert ver_roto["total_entries"] == 2
+            assert ver_roto["head_hash"] == entries[-1]["hash"]
+            assert ver_roto["broken_at_id"] == 1
     finally:
         audit.close()

@@ -176,25 +176,31 @@ class AuditLog:
 
     def verify_status(self) -> dict[str, Any]:
         """Verifica la cadena HMAC completa y devuelve diagnóstico detallado."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*), (SELECT hash FROM audit ORDER BY id DESC LIMIT 1) FROM audit"
+            ).fetchone()
+        total_entries = int(row[0]) if row else 0
+        stored_head = str(row[1]) if row and row[1] is not None else GENESIS
+
         prev = GENESIS
         expected_id = 1
         after = 0
-        total = 0
         while True:
             lote = self.entries(limit=500, after_id=after)
             if not lote:
                 return {
                     "valid": True,
-                    "total_entries": total,
-                    "head_hash": prev,
+                    "total_entries": total_entries,
+                    "head_hash": stored_head,
                     "broken_at_id": None,
                 }
             for entry in lote:
                 if entry["id"] != expected_id or entry["prev_hash"] != prev:
                     return {
                         "valid": False,
-                        "total_entries": total,
-                        "head_hash": prev,
+                        "total_entries": total_entries,
+                        "head_hash": stored_head,
                         "broken_at_id": entry["id"],
                     }
                 payload = {
@@ -204,13 +210,12 @@ class AuditLog:
                 if entry["hash"] != _entry_hash(prev, payload, self._secret):
                     return {
                         "valid": False,
-                        "total_entries": total,
-                        "head_hash": prev,
+                        "total_entries": total_entries,
+                        "head_hash": stored_head,
                         "broken_at_id": entry["id"],
                     }
                 prev = entry["hash"]
                 expected_id += 1
-                total += 1
             after = lote[-1]["id"]
 
     def verify_chain(self) -> bool:

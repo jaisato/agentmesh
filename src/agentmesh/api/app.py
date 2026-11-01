@@ -85,10 +85,10 @@ def create_app(
         if graph_provider is not None:
             graph = await graph_provider()
         else:
-            if audit_log is None:
-                audit_log = AuditLog(settings.audit_db)
-                owned_audit = True
             try:
+                if audit_log is None:
+                    audit_log = AuditLog(settings.audit_db)
+                    owned_audit = True
                 from agentmesh.graph.graph import (  # lazy
                     build_default_graph,
                     open_checkpointer,
@@ -386,7 +386,12 @@ def create_app(
         _exigir_token(request)
         audit_log = getattr(request.app.state, "audit", None)
         if audit_log is None:
-            audit_log = AuditLog(settings.audit_db)
+            if graph_provider is None:
+                raise HTTPException(503, "El registro de auditoría no está disponible")
+            try:
+                audit_log = AuditLog(settings.audit_db)
+            except Exception as exc:
+                raise HTTPException(503, "El registro de auditoría no está disponible") from exc
             request.app.state.audit = audit_log
             request.app.state.owned_audit = True
         return audit_log
