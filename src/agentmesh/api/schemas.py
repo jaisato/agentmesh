@@ -54,5 +54,25 @@ class AuditEntry(BaseModel):
 class AuditVerifyResponse(BaseModel):
     valid: bool
     total_entries: int
-    head_hash: str
-    broken_at_id: int | None = None
+    head_hash: str = Field(
+        description=(
+            "Hash del último evento verificado. Anclarlo fuera del fichero (junto con "
+            "total_entries) y compararlo en verificaciones posteriores es lo que da la "
+            "garantía fuerte frente a truncados o reconstrucciones."
+        )
+    )
+    broken_at_id: int | None = Field(
+        default=None,
+        description=(
+            "id del primer eslabón almacenado que no cuadra (hash, prev_hash o id distinto "
+            "del esperado). Si faltan eventos intermedios es el id siguiente al hueco; si "
+            "falta la cola de la cadena, MAX(id)+1."
+        ),
+    )
+    expected_id: int | None = Field(
+        default=None,
+        description=(
+            "id que la cadena esperaba en el punto de rotura. Difiere de broken_at_id cuando "
+            "se han borrado eventos: el hueco empieza en expected_id."
+        ),
+    )

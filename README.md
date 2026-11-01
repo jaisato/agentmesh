@@ -148,8 +148,10 @@ curl -N -X POST localhost:8030/chat \
 curl localhost:8030/sessions
 curl -X POST localhost:8030/sessions/<thread_id>/approve \
   -H 'Content-Type: application/json' -d '{"approved": true}'
-curl "localhost:8030/audit?limit=20&decision=allow"
-curl localhost:8030/audit/verify
+# /audit exige AM_API_TOKEN (sin él responde 503); order=desc = los más recientes primero
+curl -H "Authorization: Bearer $AM_API_TOKEN" \
+  "localhost:8030/audit?limit=20&order=desc&decision=allow"
+curl -H "Authorization: Bearer $AM_API_TOKEN" localhost:8030/audit/verify
 ```
 
 ## Configuración
@@ -166,7 +168,7 @@ completa en [.env.example](.env.example). Las más relevantes:
 | `AM_CHECKPOINT_DB` / `AM_DATABASE_URL` | sqlite local | Persistencia del grafo (Postgres si defines la URL) |
 | `AM_POLICIES_PATH` | `policies/policies.yaml` | Política declarativa de permisos |
 | `AM_AUDIT_SECRET` | usa el de aprobación | Clave HMAC de la cadena de auditoría |
-| `AM_API_TOKEN` | vacío | Bearer de la API. Vacío = sin auth (solo demo local, con los puertos en loopback); **obligatorio en producción** |
+| `AM_API_TOKEN` | vacío | Bearer de la API. Vacío = sin auth (solo demo local, con los puertos en loopback); **obligatorio en producción**. Sin él `GET /audit` y `GET /audit/verify` responden `503`: la auditoría nunca se sirve sin autenticación |
 | `AM_BIND_ADDRESS` | `127.0.0.1` | IP del host donde compose publica los puertos (API, UI, MailHog, Postgres, Ollama). La UI no autentica: para acceso remoto, túnel SSH o proxy con autenticación, no `0.0.0.0` |
 | `POSTGRES_PASSWORD` | — (obligatoria con `--profile postgres`) | Contraseña del Postgres del compose; sin ella la imagen no inicializa la base |
 | `AM_MCP_*_URL` | `http://localhost:810X/mcp` | Endpoints de los 4 servidores MCP |
@@ -242,11 +244,25 @@ en [SECURITY.md](SECURITY.md):
    hook de moderación (Llama-Guard como extensión).
 
 Auditoría append-only con hash HMAC-SHA256 encadenado (tampering detectable),
-consultable vía `GET /audit` (con filtros por `agent`, `tool`, `decision` y
-paginación por cursor `after_id`) y verificable criptográficamente en caliente
-con `GET /audit/verify` (también integrado en el panel lateral **🔒 Auditoría
-HMAC** de la UI Streamlit), y contenedor `mcp-code` endurecido (cap_drop,
-read_only, tmpfs, límites de memoria/pids).
+consultable vía `GET /audit` (filtros por `agent`, `tool` y `decision`;
+paginación por cursor con `after_id`/`before_id` y `order=asc|desc`, con
+`desc` para «los últimos N» sin recorrer el registro) y verificable
+criptográficamente en caliente con `GET /audit/verify` (también integrado en
+el panel lateral **🔒 Auditoría HMAC** de la UI Streamlit, que cachea la
+verificación 60 s y la repite a demanda). Los dos endpoints exigen
+`AM_API_TOKEN`: sin token configurado responden `503`. Y contenedor
+`mcp-code` endurecido (cap_drop, read_only, tmpfs, límites de memoria/pids).
+
+Cuando la cadena no es válida, `/audit/verify` devuelve `broken_at_id` (el
+primer eslabón almacenado que no cuadra) y `expected_id` (el que la cadena
+esperaba en ese punto): si se borró un evento intermedio el hueco empieza en
+`expected_id` (con el 2 borrado: `broken_at_id=3, expected_id=2`); si se
+borró la **cola**, no hay eslabón que falle y se detecta con el contador
+`sqlite_sequence` (`broken_at_id = expected_id = MAX(id)+1`). Esa detección
+vive dentro del propio fichero, así que es una mitigación: la **garantía
+fuerte exige anclar fuera** (otro host, un log externo, un ticket) el
+`head_hash` y `total_entries` que devuelve `/audit/verify` y comparar con esa
+ancla en las verificaciones siguientes.
 
 ### Sandbox de ejecución de código (`run_python`, apagado por defecto)
 

@@ -5,6 +5,15 @@ sqlite con ``hash = SHA-256(hash_anterior + JSON canónico del evento)``.
 Cualquier alteración o borrado posterior rompe la cadena y lo detecta
 ``verify_chain()``. Triggers SQL impiden UPDATE/DELETE (append-only real).
 
+Límites de la detección dentro del propio fichero: borrar la **cola** de la
+cadena no deja ningún eslabón que falle; se detecta porque ``sqlite_sequence``
+recuerda el mayor ``id`` emitido, pero quien pueda escribir el fichero puede
+también retocar esa tabla. La garantía fuerte exige **anclar fuera del
+fichero** el ``head_hash`` (y ``total_entries``) que devuelve ``verify_status()``
+—y ``GET /audit/verify``— y comparar con esa ancla en verificaciones
+posteriores: una cadena válida cuyo ``total_entries`` o ``head_hash`` ya no
+cuadran con la ancla ha sido truncada o reconstruida.
+
 TODO(jairo): backend Postgres para producción multi-réplica (misma
 interfaz; la cadena de hashes no cambia).
 """
@@ -107,7 +116,12 @@ class AuditLog:
                     "SELECT id, hash FROM audit ORDER BY id DESC LIMIT 1"
                 ).fetchone()
                 prev_hash = row[1] if row else GENESIS
-                entry_id = (row[0] if row else 0) + 1
+                # El siguiente id no sale solo de la última fila presente:
+                # sqlite_sequence recuerda el mayor id emitido alguna vez, así
+                # que si alguien borró la cola de la cadena el hueco se
+                # conserva (y verify_status lo reporta) en vez de reutilizar
+                # los ids borrados y «curar» la cadena con los eventos nuevos.
+                entry_id = max(row[0] if row else 0, self._issued_max_id()) + 1
                 payload = {
                     "id": entry_id,
                     "ts": ts,
@@ -129,6 +143,16 @@ class AuditLog:
             self._conn.execute("COMMIT")
         return {**payload, "prev_hash": prev_hash, "hash": entry_hash}
 
+    def _issued_max_id(self) -> int:
+        """Mayor ``id`` emitido alguna vez según ``sqlite_sequence`` (0 si ninguno).
+
+        Se llama dentro de la transacción o del lock del llamador.
+        """
+        row = self._conn.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name = 'audit'"
+        ).fetchone()
+        return int(row[0]) if row and row[0] is not None else 0
+
     async def arecord(self, **kwargs: Any) -> dict[str, Any]:
         """Versión no bloqueante para los nodos y wrappers async.
 
@@ -144,18 +168,30 @@ class AuditLog:
         *,
         limit: int | None = None,
         after_id: int = 0,
+        before_id: int | None = None,
         agent: str | None = None,
         tool: str | None = None,
         decision: str | None = None,
+        order: str = "asc",
     ) -> list[dict[str, Any]]:
-        """Eventos en orden de inserción, paginables y filtrables.
+        """Eventos filtrables y paginables por cursor.
+
+        ``after_id`` y ``before_id`` acotan la ventana de ids (exclusivos);
+        ``order`` fija el sentido: ``asc`` (orden de inserción) o ``desc``
+        (el más reciente primero: «los últimos N» sin recorrer el registro,
+        que es lo que necesita el panel de la UI).
 
         La lectura toma el mismo lock que la escritura: la conexión es
         compartida (``check_same_thread=False``) y leerla mientras se
         escribe no es seguro.
         """
+        if order not in ("asc", "desc"):
+            raise ValueError(f"order debe ser 'asc' o 'desc', no {order!r}")
         clauses = ["id > ?"]
         params: list[Any] = [after_id]
+        if before_id is not None:
+            clauses.append("id < ?")
+            params.append(before_id)
         if agent is not None:
             clauses.append("agent = ?")
             params.append(agent)
@@ -166,7 +202,10 @@ class AuditLog:
             clauses.append("decision = ?")
             params.append(decision)
         where_sql = " AND ".join(clauses)
-        query = f"SELECT {', '.join(self._COLS)} FROM audit WHERE {where_sql} ORDER BY id"
+        sentido = " DESC" if order == "desc" else ""
+        query = (
+            f"SELECT {', '.join(self._COLS)} FROM audit WHERE {where_sql} ORDER BY id{sentido}"
+        )
         if limit is not None:
             query += " LIMIT ?"
             params.append(limit)
@@ -181,22 +220,41 @@ class AuditLog:
         se leen juntos y solo se recorren los eventos hasta ese ``id``. Si no,
         con escrituras concurrentes se verificaban eventos posteriores a la
         foto y ``head_hash``/``total_entries`` no correspondían a lo verificado.
+
+        Semántica del diagnóstico cuando ``valid`` es False:
+
+        - ``broken_at_id`` es el ``id`` del primer eslabón almacenado que no
+          cuadra (hash o ``prev_hash`` incorrectos, o un ``id`` distinto del
+          esperado) y ``expected_id`` el que la cadena esperaba en ese punto.
+          Si faltan eventos intermedios difieren: con el 2 borrado se
+          reporta ``broken_at_id=3, expected_id=2`` (el hueco empieza en
+          ``expected_id``).
+        - Si lo borrado es la **cola** no hay eslabón que falle; se detecta
+          comparando ``MAX(id)`` con el mayor ``id`` emitido que recuerda
+          ``sqlite_sequence`` y se reporta ``broken_at_id = expected_id =
+          MAX(id) + 1``. Es una mitigación: la garantía fuerte exige anclar
+          ``head_hash`` fuera del fichero (ver el docstring del módulo).
         """
         with self._lock:
             row = self._conn.execute(
                 "SELECT COUNT(*), MAX(id),"
-                " (SELECT hash FROM audit ORDER BY id DESC LIMIT 1) FROM audit"
+                " (SELECT hash FROM audit ORDER BY id DESC LIMIT 1),"
+                " (SELECT seq FROM sqlite_sequence WHERE name = 'audit') FROM audit"
             ).fetchone()
         total_entries = int(row[0]) if row else 0
         last_id = int(row[1]) if row and row[1] is not None else 0
         stored_head = str(row[2]) if row and row[2] is not None else GENESIS
+        issued_id = int(row[3]) if row and row[3] is not None else 0
 
-        def resultado(broken_at_id: int | None) -> dict[str, Any]:
+        def resultado(
+            broken_at_id: int | None, expected_id: int | None = None
+        ) -> dict[str, Any]:
             return {
                 "valid": broken_at_id is None,
                 "total_entries": total_entries,
                 "head_hash": stored_head,
                 "broken_at_id": broken_at_id,
+                "expected_id": expected_id,
             }
 
         prev = GENESIS
@@ -210,19 +268,25 @@ class AuditLog:
                 if entry["id"] > last_id:
                     break
                 if entry["id"] != expected_id or entry["prev_hash"] != prev:
-                    return resultado(entry["id"])
+                    return resultado(entry["id"], expected_id)
                 payload = {
                     k: entry[k]
                     for k in ("id", "ts", "actor", "agent", "tool", "decision", "detail")
                 }
-                if entry["hash"] != _entry_hash(prev, payload, self._secret):
-                    return resultado(entry["id"])
+                esperado = _entry_hash(prev, payload, self._secret)
+                # En bytes: con str, compare_digest lanza TypeError si el
+                # valor almacenado trae algún carácter no ASCII.
+                if not hmac.compare_digest(str(entry["hash"]).encode(), esperado.encode()):
+                    return resultado(entry["id"], expected_id)
                 prev = entry["hash"]
                 expected_id += 1
             after = lote[-1]["id"]
         # La cabeza leída en la foto debe ser el último eslabón verificado.
         if prev != stored_head:
-            return resultado(last_id or None)
+            return resultado(last_id or None, last_id or None)
+        # Se emitieron ids más allá del último presente: la cola se ha borrado.
+        if issued_id > last_id:
+            return resultado(last_id + 1, last_id + 1)
         return resultado(None)
 
     def verify_chain(self) -> bool:
@@ -241,25 +305,29 @@ def fetch_recent_audit_entries(
     *,
     decision: str = "todas",
     recent_limit: int = 20,
-    page_size: int = 200,
 ) -> list[dict[str, Any]]:
-    """Recorre `/audit` con cursor `after_id` y devuelve los últimos `recent_limit` eventos."""
-    collected: list[dict[str, Any]] = []
-    after_id = 0
-    while True:
-        query = f"/audit?limit={page_size}&after_id={after_id}"
-        if decision and decision != "todas":
-            query += f"&decision={decision}"
-        batch = get_fn(query)
-        if not batch:
-            break
-        collected.extend(batch)
-        if len(collected) > recent_limit:
-            collected = collected[-recent_limit:]
-        if len(batch) < page_size:
-            break
-        after_id = int(batch[-1]["id"])
-    return collected
+    """Últimos ``recent_limit`` eventos de ``/audit``, en orden de inserción.
+
+    Una sola petición con ``order=desc``: antes se recorría el registro
+    entero desde ``after_id=0`` (páginas de 200) en cada rerun del panel.
+    """
+    query = f"/audit?limit={recent_limit}&order=desc"
+    if decision and decision != "todas":
+        query += f"&decision={decision}"
+    batch = get_fn(query) or []
+    return list(reversed(batch))
+
+
+def audit_error_message(status_code: int | None, detail: str | None = None) -> str:
+    """Texto del panel cuando ``/audit`` no responde 200 (503 sin token, 401, red…)."""
+    if status_code == 503:
+        texto = detail or "la auditoría requiere AM_API_TOKEN"
+        return texto[:1].upper() + texto[1:]
+    if status_code == 401:
+        return "Auditoría no disponible: el AM_API_TOKEN de la UI no coincide con el de la API."
+    if status_code is not None:
+        return f"No se pudo consultar la auditoría (HTTP {status_code})."
+    return "No se pudo consultar la auditoría (la API no responde)."
 
 
 def format_audit_overview(
@@ -270,8 +338,14 @@ def format_audit_overview(
     total = int(verify.get("total_entries", 0))
     head = str(verify.get("head_hash", GENESIS))
     broken_at = verify.get("broken_at_id")
+    expected = verify.get("expected_id")
     if valid:
         status_text = f"Cadena íntegra ({total} eventos · head {head[:12]}…)"
+    elif expected is not None and expected != broken_at:
+        status_text = (
+            f"Cadena rota en id={broken_at}: faltan eventos desde id={expected}"
+            f" ({total} eventos · head {head[:12]}…)"
+        )
     else:
         status_text = f"Cadena rota en id={broken_at} ({total} eventos · head {head[:12]}…)"
     rows = [
