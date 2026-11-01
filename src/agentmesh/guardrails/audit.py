@@ -139,48 +139,86 @@ class AuditLog:
 
     _COLS = ("id", "ts", "actor", "agent", "tool", "decision", "detail", "prev_hash", "hash")
 
-    def entries(self, *, limit: int | None = None, after_id: int = 0) -> list[dict[str, Any]]:
-        """Eventos en orden de inserción, paginables.
+    def entries(
+        self,
+        *,
+        limit: int | None = None,
+        after_id: int = 0,
+        agent: str | None = None,
+        tool: str | None = None,
+        decision: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Eventos en orden de inserción, paginables y filtrables.
 
         La lectura toma el mismo lock que la escritura: la conexión es
         compartida (``check_same_thread=False``) y leerla mientras se
         escribe no es seguro.
         """
-        query = f"SELECT {', '.join(self._COLS)} FROM audit WHERE id > ? ORDER BY id"
-        params: tuple[Any, ...] = (after_id,)
+        clauses = ["id > ?"]
+        params: list[Any] = [after_id]
+        if agent is not None:
+            clauses.append("agent = ?")
+            params.append(agent)
+        if tool is not None:
+            clauses.append("tool = ?")
+            params.append(tool)
+        if decision is not None:
+            clauses.append("decision = ?")
+            params.append(decision)
+        where_sql = " AND ".join(clauses)
+        query = f"SELECT {', '.join(self._COLS)} FROM audit WHERE {where_sql} ORDER BY id"
         if limit is not None:
             query += " LIMIT ?"
-            params += (limit,)
+            params.append(limit)
         with self._lock:
-            rows = self._conn.execute(query, params).fetchall()
+            rows = self._conn.execute(query, tuple(params)).fetchall()
         return [dict(zip(self._COLS, row, strict=True)) for row in rows]
+
+    def verify_status(self) -> dict[str, Any]:
+        """Verifica la cadena HMAC completa y devuelve diagnóstico detallado."""
+        prev = GENESIS
+        expected_id = 1
+        after = 0
+        total = 0
+        while True:
+            lote = self.entries(limit=500, after_id=after)
+            if not lote:
+                return {
+                    "valid": True,
+                    "total_entries": total,
+                    "head_hash": prev,
+                    "broken_at_id": None,
+                }
+            for entry in lote:
+                if entry["id"] != expected_id or entry["prev_hash"] != prev:
+                    return {
+                        "valid": False,
+                        "total_entries": total,
+                        "head_hash": prev,
+                        "broken_at_id": entry["id"],
+                    }
+                payload = {
+                    k: entry[k]
+                    for k in ("id", "ts", "actor", "agent", "tool", "decision", "detail")
+                }
+                if entry["hash"] != _entry_hash(prev, payload, self._secret):
+                    return {
+                        "valid": False,
+                        "total_entries": total,
+                        "head_hash": prev,
+                        "broken_at_id": entry["id"],
+                    }
+                prev = entry["hash"]
+                expected_id += 1
+                total += 1
+            after = lote[-1]["id"]
 
     def verify_chain(self) -> bool:
         """Recalcula la cadena completa; False si algún eslabón no cuadra.
 
         Se recorre por lotes para no cargar toda la tabla en memoria.
         """
-        prev = GENESIS
-        expected_id = 1
-        after = 0
-        while True:
-            lote = self.entries(limit=500, after_id=after)
-            if not lote:
-                return True
-            for entry in lote:
-                # Un hueco en los ids delata un borrado aunque los hashes
-                # se hayan recalculado.
-                if entry["id"] != expected_id or entry["prev_hash"] != prev:
-                    return False
-                payload = {
-                    k: entry[k]
-                    for k in ("id", "ts", "actor", "agent", "tool", "decision", "detail")
-                }
-                if entry["hash"] != _entry_hash(prev, payload, self._secret):
-                    return False
-                prev = entry["hash"]
-                expected_id += 1
-            after = lote[-1]["id"]
+        return bool(self.verify_status()["valid"])
 
     def close(self) -> None:
         self._conn.close()

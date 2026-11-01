@@ -350,3 +350,38 @@ def test_un_turno_pausado_no_devuelve_respuesta_final():
         body = client.post("/sessions/t1/approve", json={"approved": True}).json()
     assert body["final"] == "", f"se coló un mensaje intermedio: {body['final']!r}"
     assert body["pending_interrupt"]["type"] == "approval"
+
+
+def test_audit_endpoints_listan_filtran_y_verifican_cadena(tmp_path):
+    from agentmesh.guardrails.audit import AuditLog
+
+    audit = AuditLog(tmp_path / "audit.sqlite3")
+    audit.record(actor="u1", agent="datos", tool="geocode_city", decision="allow", detail="ok")
+    audit.record(actor="u1", agent="comunicaciones", tool="send_email", decision="deny", detail="x")
+    try:
+        app = create_app(
+            graph_provider=_provider(FakeGraph()),
+            registry=FakeRegistry(),
+            settings=Settings(approval_secret=SECRET, api_token="t-secreto"),
+            audit=audit,
+        )
+        with TestClient(app) as client:
+            assert client.get("/audit").status_code == 401
+            assert client.get("/audit/verify").status_code == 401
+
+            headers = {"Authorization": "Bearer t-secreto"}
+            entries = client.get("/audit", headers=headers).json()
+            assert len(entries) == 2
+            assert [e["agent"] for e in entries] == ["datos", "comunicaciones"]
+
+            solo_deny = client.get("/audit?decision=deny", headers=headers).json()
+            assert len(solo_deny) == 1
+            assert solo_deny[0]["tool"] == "send_email"
+
+            ver = client.get("/audit/verify", headers=headers).json()
+            assert ver["valid"] is True
+            assert ver["total_entries"] == 2
+            assert ver["head_hash"] == entries[-1]["hash"]
+            assert ver["broken_at_id"] is None
+    finally:
+        audit.close()
