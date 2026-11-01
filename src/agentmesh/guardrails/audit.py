@@ -227,3 +227,32 @@ class AuditLog:
 
     def close(self) -> None:
         self._conn.close()
+
+
+def format_audit_overview(
+    verify: dict[str, Any], entries: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Formatea el resumen de integridad y filas recientes para la UI o CLI."""
+    valid = bool(verify.get("valid", False))
+    total = int(verify.get("total_entries", 0))
+    head = str(verify.get("head_hash", GENESIS))
+    broken_at = verify.get("broken_at_id")
+    if valid:
+        status_text = f"Cadena íntegra ({total} eventos · head {head[:12]}…)"
+    else:
+        status_text = f"Cadena rota en id={broken_at} ({total} eventos · head {head[:12]}…)"
+    rows = [
+        {
+            "id": e.get("id"),
+            "agent": e.get("agent", ""),
+            "tool": e.get("tool", ""),
+            "decision": e.get("decision", ""),
+            "hash": str(e.get("hash", ""))[:10],
+        }
+        for e in reversed(entries)
+    ]
+    return {
+        "valid": valid,
+        "status_text": status_text,
+        "rows": rows,
+    }

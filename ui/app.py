@@ -16,6 +16,8 @@ from typing import Any
 import httpx
 import streamlit as st
 
+from agentmesh.guardrails.audit import format_audit_overview
+
 API_URL = os.getenv("AM_API_URL", "http://localhost:8030")
 #: Bearer opcional: vacío en la demo local, obligatorio en producción.
 API_TOKEN = os.getenv("AM_API_TOKEN", "")
@@ -209,6 +211,32 @@ with st.sidebar:
             st.rerun()
         except httpx.HTTPStatusError as exc:
             st.toast(f"No se pudo reanudar: {exc.response.json().get('detail', exc)}")
+
+    st.divider()
+    with st.expander("🔒 Auditoría HMAC", expanded=False):
+        decision_filter = st.selectbox(
+            "Filtrar por decisión",
+            options=["todas", "allow", "deny", "require_approval", "error"],
+            index=0,
+            key="audit-decision-filter",
+        )
+        try:
+            verify_data = api_get("/audit/verify")
+            query = "/audit?limit=20"
+            if decision_filter != "todas":
+                query += f"&decision={decision_filter}"
+            audit_entries = api_get(query)
+            overview = format_audit_overview(verify_data, audit_entries)
+            if overview["valid"]:
+                st.success(overview["status_text"])
+            else:
+                st.error(overview["status_text"])
+            if overview["rows"]:
+                st.dataframe(overview["rows"], width="stretch", hide_index=True)
+            else:
+                st.caption("Sin eventos de auditoría para este filtro.")
+        except httpx.HTTPError as exc:
+            st.warning(f"No se pudo consultar la auditoría ({exc}).")
 
 
 # ----------------------------------------------------------------------
