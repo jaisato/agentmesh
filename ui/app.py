@@ -16,7 +16,7 @@ from typing import Any
 import httpx
 import streamlit as st
 
-from agentmesh.guardrails.audit import format_audit_overview
+from agentmesh.guardrails.audit import fetch_recent_audit_entries, format_audit_overview
 
 API_URL = os.getenv("AM_API_URL", "http://localhost:8030")
 #: Bearer opcional: vacío en la demo local, obligatorio en producción.
@@ -222,10 +222,9 @@ with st.sidebar:
         )
         try:
             verify_data = api_get("/audit/verify")
-            query = "/audit?limit=20"
-            if decision_filter != "todas":
-                query += f"&decision={decision_filter}"
-            audit_entries = api_get(query)
+            audit_entries = fetch_recent_audit_entries(
+                api_get, decision=decision_filter, recent_limit=20
+            )
             overview = format_audit_overview(verify_data, audit_entries)
             if overview["valid"]:
                 st.success(overview["status_text"])
