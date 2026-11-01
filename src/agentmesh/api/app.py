@@ -33,6 +33,8 @@ from agentmesh.api.events import sse_event, stream_graph_events
 from agentmesh.api.registry import TaskRegistry
 from agentmesh.api.schemas import (
     ApproveRequest,
+    AuditEntry,
+    AuditVerifyResponse,
     ChatRequest,
     HistoryMessage,
     ResumeRequest,
@@ -42,6 +44,7 @@ from agentmesh.api.schemas import (
 from agentmesh.api.tokens import issue_approval_token
 from agentmesh.approvals import approved_message, normalize_edits
 from agentmesh.config import Settings, get_settings
+from agentmesh.guardrails.audit import AuditLog
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +69,7 @@ def create_app(
     graph_provider: GraphProvider | None = None,
     registry: TaskRegistry | None = None,
     settings: Settings | None = None,
+    audit: AuditLog | None = None,
 ) -> FastAPI:
     """Crea la aplicación. Sin ``graph_provider`` construye el grafo real."""
     settings = settings or get_settings()
@@ -76,17 +80,24 @@ def create_app(
         stack = AsyncExitStack()
         graph = None
         tools_by_agent: dict[str, list[str]] = {}
+        audit_log = audit
+        owned_audit = False
         if graph_provider is not None:
             graph = await graph_provider()
         else:
             try:
+                if audit_log is None:
+                    audit_log = AuditLog(settings.audit_db)
+                    owned_audit = True
                 from agentmesh.graph.graph import (  # lazy
                     build_default_graph,
                     open_checkpointer,
                 )
 
                 checkpointer = await stack.enter_async_context(open_checkpointer(settings))
-                graph, tools_by_agent = await build_default_graph(settings, checkpointer)
+                graph, tools_by_agent = await build_default_graph(
+                    settings, checkpointer, audit=audit_log
+                )
                 if vacios := [a for a, t in tools_by_agent.items() if not t]:
                     logger.warning(
                         "Agentes sin ninguna tool (¿servidores MCP caídos?): %s",
@@ -98,6 +109,8 @@ def create_app(
         app.state.tools_by_agent = tools_by_agent
         app.state.registry = registry
         app.state.settings = settings
+        app.state.audit = audit_log
+        app.state.owned_audit = owned_audit
         try:
             yield
         finally:
@@ -106,6 +119,8 @@ def create_app(
             for thread_id in registry.active_threads():
                 registry.cancel(thread_id)
             await stack.aclose()
+            if getattr(app.state, "owned_audit", False) and app.state.audit is not None:
+                app.state.audit.close()
 
     app = FastAPI(
         title="AgentMesh API",
@@ -365,6 +380,52 @@ def create_app(
         _exigir_libre(thread_id)
         salida = await _ejecutar(thread_id, (graph, graph_input))
         return {"thread_id": thread_id, "resumed": True, **salida}
+
+    # ------------------------------------------------------------------
+    def _audit(request: Request) -> AuditLog:
+        _exigir_token(request)
+        audit_log = getattr(request.app.state, "audit", None)
+        if audit_log is None:
+            if graph_provider is None:
+                raise HTTPException(503, "El registro de auditoría no está disponible")
+            try:
+                audit_log = AuditLog(settings.audit_db)
+            except Exception as exc:
+                raise HTTPException(503, "El registro de auditoría no está disponible") from exc
+            request.app.state.audit = audit_log
+            request.app.state.owned_audit = True
+        return audit_log
+
+    @app.get("/audit", response_model=list[AuditEntry])
+    async def list_audit(
+        request: Request,
+        limit: int = 100,
+        after_id: int = 0,
+        agent: str | None = None,
+        tool: str | None = None,
+        decision: str | None = None,
+    ) -> list[AuditEntry]:
+        """Consulta paginada y filtrable de eventos de auditoría."""
+        audit_log = _audit(request)
+        bounded_limit = max(1, min(limit, 500))
+        bounded_after = max(0, after_id)
+        rows = await asyncio.to_thread(
+            lambda: audit_log.entries(
+                limit=bounded_limit,
+                after_id=bounded_after,
+                agent=agent,
+                tool=tool,
+                decision=decision,
+            )
+        )
+        return [AuditEntry(**row) for row in rows]
+
+    @app.get("/audit/verify", response_model=AuditVerifyResponse)
+    async def verify_audit(request: Request) -> AuditVerifyResponse:
+        """Verifica la integridad de la cadena HMAC de auditoría."""
+        audit_log = _audit(request)
+        status = await asyncio.to_thread(audit_log.verify_status)
+        return AuditVerifyResponse(**status)
 
     return app
 

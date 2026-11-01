@@ -37,3 +37,22 @@ class SessionHistory(BaseModel):
     messages: list[HistoryMessage]
     pending_interrupt: dict[str, Any] | None = None
     next_nodes: list[str] = Field(default_factory=list)
+
+
+class AuditEntry(BaseModel):
+    id: int
+    ts: str
+    actor: str
+    agent: str
+    tool: str
+    decision: str
+    detail: str
+    prev_hash: str
+    hash: str
+
+
+class AuditVerifyResponse(BaseModel):
+    valid: bool
+    total_entries: int
+    head_hash: str
+    broken_at_id: int | None = None

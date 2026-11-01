@@ -427,7 +427,7 @@ async def open_checkpointer(settings: Settings) -> AsyncIterator[Any]:
 
 
 async def build_default_graph(
-    settings: Settings, checkpointer: Any
+    settings: Settings, checkpointer: Any, audit: AuditLog | None = None
 ) -> tuple[Any, dict[str, list[str]]]:
     """Grafo de producción: tools MCP reales + tools locales + LLM + auditoría.
 
@@ -438,7 +438,7 @@ async def build_default_graph(
     from agentmesh.llm import chat_model  # lazy
     from agentmesh.tools.local import load_local_tools_by_agent  # lazy
 
-    audit = AuditLog(settings.audit_db)
+    audit = audit or AuditLog(settings.audit_db)
     policy = PolicyEngine.from_yaml(settings.policies_path, audit=audit)
     tools_by_agent = await load_mcp_tools_by_agent(settings)
     # Tools locales (hoy ``run_python`` si AM_SANDBOX_ENABLED): entran por
