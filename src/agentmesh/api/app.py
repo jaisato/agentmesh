@@ -23,7 +23,7 @@ import logging
 import secrets
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
-from typing import Any
+from typing import Any, Literal
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request
@@ -383,6 +383,15 @@ def create_app(
 
     # ------------------------------------------------------------------
     def _audit(request: Request) -> AuditLog:
+        # Sin AM_API_TOKEN el resto de la API queda abierta a propósito (demo
+        # local), pero el registro de auditoría contiene actores, destinatarios
+        # y argumentos de cada tool: no se sirve sin autenticación.
+        if not settings.api_token:
+            raise HTTPException(
+                503,
+                "la auditoría requiere AM_API_TOKEN: define el token de la API "
+                "(y el mismo valor en la UI) para consultar /audit",
+            )
         _exigir_token(request)
         audit_log = getattr(request.app.state, "audit", None)
         if audit_log is None:
@@ -401,18 +410,28 @@ def create_app(
         request: Request,
         limit: int = 100,
         after_id: int = 0,
+        before_id: int | None = None,
+        order: Literal["asc", "desc"] = "asc",
         agent: str | None = None,
         tool: str | None = None,
         decision: str | None = None,
     ) -> list[AuditEntry]:
-        """Consulta paginada y filtrable de eventos de auditoría."""
+        """Consulta paginada y filtrable de eventos de auditoría.
+
+        ``order=desc`` devuelve los más recientes primero (los últimos N sin
+        recorrer el registro); ``after_id``/``before_id`` acotan la ventana de
+        ids, exclusivos, en cualquiera de los dos sentidos.
+        """
         audit_log = _audit(request)
         bounded_limit = max(1, min(limit, 500))
         bounded_after = max(0, after_id)
+        bounded_before = None if before_id is None else max(0, before_id)
         rows = await asyncio.to_thread(
             lambda: audit_log.entries(
                 limit=bounded_limit,
                 after_id=bounded_after,
+                before_id=bounded_before,
+                order=order,
                 agent=agent,
                 tool=tool,
                 decision=decision,

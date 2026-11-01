@@ -378,11 +378,24 @@ def test_audit_endpoints_listan_filtran_y_verifican_cadena(tmp_path):
             assert len(solo_deny) == 1
             assert solo_deny[0]["tool"] == "send_email"
 
+            def ids(query: str) -> list[int]:
+                return [e["id"] for e in client.get(query, headers=headers).json()]
+
+            # order=desc: los más recientes primero, acotable y combinable con filtros.
+            assert ids("/audit?order=desc") == [2, 1]
+            assert ids("/audit?order=desc&limit=1") == [2]
+            assert ids("/audit?order=desc&before_id=2") == [1]
+            assert ids("/audit?after_id=1&before_id=2") == []
+            assert ids("/audit?before_id=-5") == []
+            assert ids("/audit?order=desc&decision=allow") == [1]
+            assert client.get("/audit?order=sideways", headers=headers).status_code == 422
+
             ver = client.get("/audit/verify", headers=headers).json()
             assert ver["valid"] is True
             assert ver["total_entries"] == 2
             assert ver["head_hash"] == entries[-1]["hash"]
             assert ver["broken_at_id"] is None
+            assert ver["expected_id"] is None
 
             # Corromper el primer registro mantiene total_entries y head_hash reales
             audit._conn.execute("DROP TRIGGER audit_no_update")
@@ -392,6 +405,7 @@ def test_audit_endpoints_listan_filtran_y_verifican_cadena(tmp_path):
             assert ver_roto["total_entries"] == 2
             assert ver_roto["head_hash"] == entries[-1]["hash"]
             assert ver_roto["broken_at_id"] == 1
+            assert ver_roto["expected_id"] == 1
 
             from agentmesh.guardrails.audit import (
                 fetch_recent_audit_entries,
@@ -399,9 +413,7 @@ def test_audit_endpoints_listan_filtran_y_verifican_cadena(tmp_path):
             )
 
             recientes = fetch_recent_audit_entries(
-                lambda q: client.get(q, headers=headers).json(),
-                recent_limit=1,
-                page_size=1,
+                lambda q: client.get(q, headers=headers).json(), recent_limit=1
             )
             assert [r["id"] for r in recientes] == [2]
 
@@ -413,6 +425,55 @@ def test_audit_endpoints_listan_filtran_y_verifican_cadena(tmp_path):
             resumen_roto = format_audit_overview(ver_roto, entries)
             assert resumen_roto["valid"] is False
             assert "Cadena rota en id=1" in resumen_roto["status_text"]
+    finally:
+        audit.close()
+
+
+def test_audit_sin_token_configurado_responde_503_y_el_resto_sigue_abierto(tmp_path):
+    """Sin AM_API_TOKEN la demo local no autentica, pero la auditoría no se sirve."""
+    from agentmesh.guardrails.audit import AuditLog
+
+    audit = AuditLog(tmp_path / "audit.sqlite3")
+    audit.record(actor="u1", agent="datos", tool="geocode_city", decision="allow", detail="ok")
+    try:
+        app = create_app(
+            graph_provider=_provider(FakeGraph()),
+            registry=FakeRegistry(),
+            settings=Settings(approval_secret=SECRET),  # api_token vacío (el valor por defecto)
+            audit=audit,
+        )
+        with TestClient(app) as client:
+            for ruta in ("/audit", "/audit?order=desc&limit=20", "/audit/verify"):
+                respuesta = client.get(ruta)
+                assert respuesta.status_code == 503, ruta
+                assert "la auditoría requiere AM_API_TOKEN" in respuesta.json()["detail"]
+            # Mandar un token cualquiera no cambia nada: no hay ninguno configurado.
+            assert client.get("/audit", headers={"Authorization": "Bearer x"}).status_code == 503
+            # El resto de la API conserva el comportamiento de demo local.
+            assert client.get("/sessions").status_code == 200
+            assert client.get("/health").status_code == 200
+    finally:
+        audit.close()
+
+
+def test_audit_con_token_configurado_exige_el_token_correcto(tmp_path):
+    from agentmesh.guardrails.audit import AuditLog
+
+    audit = AuditLog(tmp_path / "audit.sqlite3")
+    try:
+        app = create_app(
+            graph_provider=_provider(FakeGraph()),
+            registry=FakeRegistry(),
+            settings=Settings(approval_secret=SECRET, api_token="t-secreto"),
+            audit=audit,
+        )
+        with TestClient(app) as client:
+            assert client.get("/audit").status_code == 401
+            mal = {"Authorization": "Bearer otro"}
+            assert client.get("/audit/verify", headers=mal).status_code == 401
+            ok = {"Authorization": "Bearer t-secreto"}
+            assert client.get("/audit", headers=ok).status_code == 200
+            assert client.get("/audit/verify", headers=ok).json()["valid"] is True
     finally:
         audit.close()
 
