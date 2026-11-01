@@ -58,6 +58,15 @@ class Settings(BaseSettings):
     # --- Aprobaciones HITL ---
     approval_secret: str = PLACEHOLDER_SECRET
     approval_ttl: int = 900
+    #: Clave HMAC de la cadena de auditoría. Vacía = la de aprobación (lo que
+    #: ya hacía compose). Va en Settings, y no en un ``os.getenv`` suelto, para
+    #: que la lea también del ``.env`` fuera de compose (``uvicorn`` directo).
+    audit_secret: str = ""
+
+    @property
+    def effective_audit_secret(self) -> str:
+        """Clave con la que se firma la cadena de auditoría."""
+        return self.audit_secret or self.approval_secret
 
     # --- Persistencia ---
     checkpoint_db: str = "data/checkpoints.sqlite3"

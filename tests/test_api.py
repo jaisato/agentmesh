@@ -394,3 +394,28 @@ def test_audit_endpoints_listan_filtran_y_verifican_cadena(tmp_path):
             assert ver_roto["broken_at_id"] == 1
     finally:
         audit.close()
+
+
+def test_audit_usa_la_clave_de_settings_y_tambien_desde_env_file(tmp_path, monkeypatch):
+    """AM_AUDIT_SECRET se leía con os.getenv: en el .env (fuera de compose) se ignoraba."""
+    from agentmesh.guardrails.audit import AuditLog
+
+    env = tmp_path / ".env"
+    env.write_text(f"AM_APPROVAL_SECRET={SECRET}\nAM_AUDIT_SECRET=clave-de-auditoria\n")
+    monkeypatch.setitem(Settings.model_config, "env_file", str(env))
+    settings = Settings(audit_db=str(tmp_path / "audit.sqlite3"), api_token="t")
+    assert settings.effective_audit_secret == "clave-de-auditoria"
+    assert Settings(approval_secret=SECRET, audit_secret="").effective_audit_secret == SECRET
+
+    # Eventos escritos por el grafo con la clave de Settings...
+    escritor = AuditLog(settings.audit_db, secret="clave-de-auditoria")
+    escritor.record(actor="u", agent="datos", tool="t", decision="allow", detail="x")
+    escritor.close()
+    # ...y verificados por la API, que abre el log con la misma clave.
+    app = create_app(
+        graph_provider=_provider(FakeGraph()), registry=FakeRegistry(), settings=settings
+    )
+    with TestClient(app) as client:
+        ver = client.get("/audit/verify", headers={"Authorization": "Bearer t"}).json()
+    assert ver["valid"] is True
+    assert ver["total_entries"] == 1

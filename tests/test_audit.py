@@ -86,3 +86,29 @@ def test_update_y_delete_bloqueados_por_trigger(audit, tmp_path):
     with pytest.raises(sqlite3.DatabaseError, match="append-only"):
         conn.execute("DELETE FROM audit")
     conn.close()
+
+
+def test_verify_status_es_una_foto_fija_con_escrituras_concurrentes(audit, monkeypatch):
+    """head_hash y total_entries deben corresponder a lo que se verificó."""
+    for i in range(3):
+        audit.record(actor="x", agent="datos", tool=f"t{i}", decision="allow", detail=str(i))
+    cabeza = audit.entries()[-1]["hash"]
+
+    original = audit.entries
+    escrito = False
+
+    def entries_con_escritura(**kwargs):
+        nonlocal escrito
+        if not escrito:  # otro proceso añade un evento en mitad de la verificación
+            escrito = True
+            audit.record(actor="x", agent="datos", tool="tarde", decision="allow", detail="")
+        return original(**kwargs)
+
+    monkeypatch.setattr(audit, "entries", entries_con_escritura)
+    estado = audit.verify_status()
+    assert estado == {
+        "valid": True,
+        "total_entries": 3,
+        "head_hash": cabeza,
+        "broken_at_id": None,
+    }
