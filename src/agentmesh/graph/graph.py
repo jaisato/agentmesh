@@ -438,7 +438,7 @@ async def build_default_graph(
     from agentmesh.llm import chat_model  # lazy
     from agentmesh.tools.local import load_local_tools_by_agent  # lazy
 
-    audit = audit or AuditLog(settings.audit_db)
+    audit = audit or AuditLog(settings.audit_db, secret=settings.effective_audit_secret)
     policy = PolicyEngine.from_yaml(settings.policies_path, audit=audit)
     tools_by_agent = await load_mcp_tools_by_agent(settings)
     # Tools locales (hoy ``run_python`` si AM_SANDBOX_ENABLED): entran por
