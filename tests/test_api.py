@@ -392,5 +392,26 @@ def test_audit_endpoints_listan_filtran_y_verifican_cadena(tmp_path):
             assert ver_roto["total_entries"] == 2
             assert ver_roto["head_hash"] == entries[-1]["hash"]
             assert ver_roto["broken_at_id"] == 1
+
+            from agentmesh.guardrails.audit import (
+                fetch_recent_audit_entries,
+                format_audit_overview,
+            )
+
+            recientes = fetch_recent_audit_entries(
+                lambda q: client.get(q, headers=headers).json(),
+                recent_limit=1,
+                page_size=1,
+            )
+            assert [r["id"] for r in recientes] == [2]
+
+            resumen_ok = format_audit_overview(ver, entries)
+            assert resumen_ok["valid"] is True
+            assert "Cadena íntegra (2 eventos" in resumen_ok["status_text"]
+            assert [r["id"] for r in resumen_ok["rows"]] == [2, 1]
+
+            resumen_roto = format_audit_overview(ver_roto, entries)
+            assert resumen_roto["valid"] is False
+            assert "Cadena rota en id=1" in resumen_roto["status_text"]
     finally:
         audit.close()

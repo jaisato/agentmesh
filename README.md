@@ -148,6 +148,8 @@ curl -N -X POST localhost:8030/chat \
 curl localhost:8030/sessions
 curl -X POST localhost:8030/sessions/<thread_id>/approve \
   -H 'Content-Type: application/json' -d '{"approved": true}'
+curl "localhost:8030/audit?limit=20&decision=allow"
+curl localhost:8030/audit/verify
 ```
 
 ## Configuración
@@ -239,8 +241,12 @@ en [SECURITY.md](SECURITY.md):
 3. **Salida**: redacción de PII por regex (email, teléfono, DNI/NIE, IBAN) y
    hook de moderación (Llama-Guard como extensión).
 
-Auditoría append-only con hash encadenado (tampering detectable) y contenedor
-`mcp-code` endurecido (cap_drop, read_only, tmpfs, límites de memoria/pids).
+Auditoría append-only con hash HMAC-SHA256 encadenado (tampering detectable),
+consultable vía `GET /audit` (con filtros por `agent`, `tool`, `decision` y
+paginación por cursor `after_id`) y verificable criptográficamente en caliente
+con `GET /audit/verify` (también integrado en el panel lateral **🔒 Auditoría
+HMAC** de la UI Streamlit), y contenedor `mcp-code` endurecido (cap_drop,
+read_only, tmpfs, límites de memoria/pids).
 
 ### Sandbox de ejecución de código (`run_python`, apagado por defecto)
 

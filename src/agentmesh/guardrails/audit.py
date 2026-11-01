@@ -227,3 +227,58 @@ class AuditLog:
 
     def close(self) -> None:
         self._conn.close()
+
+
+def fetch_recent_audit_entries(
+    get_fn: Any,
+    *,
+    decision: str = "todas",
+    recent_limit: int = 20,
+    page_size: int = 200,
+) -> list[dict[str, Any]]:
+    """Recorre `/audit` con cursor `after_id` y devuelve los últimos `recent_limit` eventos."""
+    collected: list[dict[str, Any]] = []
+    after_id = 0
+    while True:
+        query = f"/audit?limit={page_size}&after_id={after_id}"
+        if decision and decision != "todas":
+            query += f"&decision={decision}"
+        batch = get_fn(query)
+        if not batch:
+            break
+        collected.extend(batch)
+        if len(collected) > recent_limit:
+            collected = collected[-recent_limit:]
+        if len(batch) < page_size:
+            break
+        after_id = int(batch[-1]["id"])
+    return collected
+
+
+def format_audit_overview(
+    verify: dict[str, Any], entries: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Formatea el resumen de integridad y filas recientes para la UI o CLI."""
+    valid = bool(verify.get("valid", False))
+    total = int(verify.get("total_entries", 0))
+    head = str(verify.get("head_hash", GENESIS))
+    broken_at = verify.get("broken_at_id")
+    if valid:
+        status_text = f"Cadena íntegra ({total} eventos · head {head[:12]}…)"
+    else:
+        status_text = f"Cadena rota en id={broken_at} ({total} eventos · head {head[:12]}…)"
+    rows = [
+        {
+            "id": e.get("id"),
+            "agent": e.get("agent", ""),
+            "tool": e.get("tool", ""),
+            "decision": e.get("decision", ""),
+            "hash": str(e.get("hash", ""))[:10],
+        }
+        for e in reversed(entries)
+    ]
+    return {
+        "valid": valid,
+        "status_text": status_text,
+        "rows": rows,
+    }
