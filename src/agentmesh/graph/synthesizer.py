@@ -12,7 +12,7 @@ import logging
 from typing import Any
 
 from agentmesh.config import Settings
-from agentmesh.guardrails.output_filter import moderate, redact
+from agentmesh.guardrails.output_filter import moderate, neutralize_markdown_images, redact
 from agentmesh.llm import acomplete
 
 logger = logging.getLogger(__name__)
@@ -96,4 +96,5 @@ async def synthesize(
         return "La respuesta generada no superó la moderación de salida."
     # El email del usuario aprobado ya es conocido por él; aun así la
     # respuesta final redacta PII por defecto (los datos viajan por logs).
-    return redact(text).text
+    # Las imágenes markdown se desactivan: el cliente las descargaría solo.
+    return neutralize_markdown_images(redact(text).text)

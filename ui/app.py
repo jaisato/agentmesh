@@ -21,6 +21,7 @@ from agentmesh.guardrails.audit import (
     fetch_recent_audit_entries,
     format_audit_overview,
 )
+from agentmesh.guardrails.output_filter import neutralize_markdown_images
 
 API_URL = os.getenv("AM_API_URL", "http://localhost:8030")
 #: Bearer opcional: vacío en la demo local, obligatorio en producción.
@@ -285,7 +286,7 @@ if state.thread_id:
 
 for message in state.history:
     with st.chat_message(message["role"]):
-        st.markdown(message["content"])
+        st.markdown(neutralize_markdown_images(message["content"]))
 
 # El servidor manda: si la aprobación ya se resolvió, el formulario debe
 # desaparecer solo, sin que el usuario tenga que refrescar nada a mano.
@@ -300,7 +301,9 @@ if state.pending_approval:
     args = payload.get("args", {})
     with st.container(border=True):
         st.subheader("✋ Aprobación requerida")
-        st.write(payload.get("mensaje", f"La tool '{payload.get('tool')}' requiere aprobación."))
+        st.write(neutralize_markdown_images(
+            payload.get("mensaje", f"La tool '{payload.get('tool')}' requiere aprobación.")
+        ))
         to = st.text_input("Para", value=str(args.get("to", "")), key="appr-to")
         subject = st.text_input("Asunto", value=str(args.get("subject", "")), key="appr-subject")
         body = st.text_area("Cuerpo", value=str(args.get("body", "")), height=180, key="appr-body")
@@ -335,7 +338,7 @@ if state.pending_approval:
 if state.pending_clarify:
     with st.container(border=True):
         st.subheader("❓ El asistente necesita una aclaración")
-        st.write(state.pending_clarify.get("question", ""))
+        st.write(neutralize_markdown_images(state.pending_clarify.get("question", "")))
         answer = st.text_input("Tu respuesta", key="clarify-answer")
         if st.button("Responder", type="primary") and answer:
             if accion_hitl(
@@ -360,7 +363,7 @@ prompt = st.chat_input(
 if prompt:
     state.history.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
-        st.markdown(prompt)
+        st.markdown(neutralize_markdown_images(prompt))
 
     with st.chat_message("assistant"):
         status = st.status("Supervisando…", expanded=False)
@@ -375,12 +378,17 @@ if prompt:
                 elif event == "node":
                     status.update(label=f"Nodo activo: **{data.get('node')}**")
                 elif event == "tool_call":
-                    status.write(f"🔧 Tool: `{data.get('tool')}` args={data.get('args')}")
+                    status.write(neutralize_markdown_images(
+                        f"🔧 Tool: `{data.get('tool')}` args={data.get('args')}"
+                    ))
                 elif event == "tool_result":
-                    status.write(f"📦 Resultado de `{data.get('tool')}` recibido")
+                    status.write(neutralize_markdown_images(
+                        f"📦 Resultado de `{data.get('tool')}` recibido"
+                    ))
                 elif event == "token":
                     streamed += data.get("content", "")
-                    placeholder.markdown(streamed + "▌")
+                    # Sobre el texto ACUMULADO: «!» y «[» pueden llegar en tokens distintos.
+                    placeholder.markdown(neutralize_markdown_images(streamed + "▌"))
                 elif event == "interrupt":
                     interrupted = True
                     if data.get("type") == "approval":
@@ -397,6 +405,8 @@ if prompt:
         status.update(label="Turno completado", state="complete")
         if interrupted and not final_text:
             final_text = "⏸️ Ejecución pausada: revisa la aprobación/aclaración pendiente."
-        placeholder.markdown(final_text or streamed or "(sin respuesta)")
+        placeholder.markdown(
+            neutralize_markdown_images(final_text or streamed or "(sin respuesta)")
+        )
         state.history.append({"role": "assistant", "content": final_text or streamed})
     st.rerun()
