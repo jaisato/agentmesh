@@ -45,6 +45,7 @@ from agentmesh.api.tokens import issue_approval_token
 from agentmesh.approvals import approved_message, normalize_edits
 from agentmesh.config import Settings, get_settings
 from agentmesh.guardrails.audit import AuditLog
+from agentmesh.guardrails.output_filter import redact
 
 logger = logging.getLogger(__name__)
 
@@ -303,6 +304,12 @@ def create_app(
             # respuesta en el chat.
             if (getattr(message, "additional_kwargs", None) or {}).get("am_internal"):
                 continue
+            # Un resultado de tool es dato externo (destinatarios de un borrador,
+            # emails o teléfonos de un documento): el evento SSE `tool_result` ya
+            # lo entrega redactado, y el historial lo devolvía en claro a quien
+            # lo pidiera después. La respuesta del sintetizador ya llega redactada.
+            if role == "tool":
+                content = redact(content).text
             messages.append(
                 HistoryMessage(role=role, content=content,
                                tool=getattr(message, "name", None) if role == "tool" else None)

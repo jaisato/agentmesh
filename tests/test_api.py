@@ -244,6 +244,27 @@ def test_history_mapea_roles_e_interrupt():
     assert data["pending_interrupt"]["type"] == "approval"
 
 
+def test_history_redacta_pii_de_los_resultados_de_tools():
+    """Como el evento SSE `tool_result`: el historial no devuelve la PII en claro."""
+    messages = [
+        HumanMessage(content="manda el informe a ana.perez@example.com"),
+        ToolMessage(
+            content="Borrador d-1 para ana.perez@example.com (tel. 612 345 678)",
+            tool_call_id="c1",
+            name="draft_email",
+        ),
+    ]
+    with make_client(FakeGraph(snap=snapshot(messages=messages))) as client:
+        data = client.get("/sessions/t1/history").json()
+    tool = data["messages"][1]
+    assert tool["tool"] == "draft_email"
+    assert "ana.perez@example.com" not in tool["content"]
+    assert "612 345 678" not in tool["content"]
+    assert "[EMAIL-REDACTADO]" in tool["content"] and "[TELEFONO-REDACTADO]" in tool["content"]
+    # Lo que escribió el propio usuario se le devuelve tal cual.
+    assert data["messages"][0]["content"] == "manda el informe a ana.perez@example.com"
+
+
 def test_sessions_vacio_sin_checkpointer():
     with make_client(FakeGraph()) as client:
         assert client.get("/sessions").json() == []
