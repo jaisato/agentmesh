@@ -103,3 +103,26 @@ async def test_cada_resultado_del_resumen_sin_llm_respeta_el_tope_ya_redactado()
     lleno = await resumen("612345678 " * 300)
     assert len(lleno) - len(await resumen("")) == 2000
     assert "612345678" not in lleno
+
+
+async def test_el_prompt_del_sintetizador_no_lleva_un_dato_partido(monkeypatch):
+    """El prompt recorta a 2000 cada resultado: un dato a caballo se queda fuera entero.
+
+    El modelo recibía el trozo (23 de los 24 caracteres de un IBAN) y podía
+    repetirlo en la respuesta, donde la redacción ya no lo reconoce.
+    """
+    visto = {}
+
+    async def captura(messages, *args, **kwargs):
+        visto["prompt"] = messages[1]["content"]
+        return "respuesta del modelo"
+
+    monkeypatch.setattr(modulo, "acomplete", captura)
+    iban = "ES9121000418450200051332"
+    contenido = "Contacto: ana.perez@example.com. "
+    contenido += "x" * (2000 - len(contenido) - 23 - 1) + f" {iban} y sigue"
+    artifacts = {"documentos": [{"tool": "extract_text", "content": contenido}]}
+    await synthesize("resume el documento", artifacts, Settings(), use_llm=True)
+    assert iban[:10] not in visto["prompt"]
+    # Lo que cabe entero llega al modelo tal cual: lo que lee no se redacta.
+    assert "ana.perez@example.com" in visto["prompt"]

@@ -277,3 +277,100 @@ def test_la_ui_neutraliza_todo_lo_que_renderiza_como_markdown():
         if not filtrado and not (isinstance(primero, ast.Constant)):
             sin_filtro.append(nodo.lineno)
     assert not sin_filtro, f"llamadas que renderizan markdown sin el filtro: líneas {sin_filtro}"
+
+
+# ----------------------------------------------------------------------
+# Recorte sin partir un dato
+# ----------------------------------------------------------------------
+
+from agentmesh.guardrails import output_filter  # noqa: E402
+from agentmesh.guardrails.output_filter import truncate_without_splitting_pii  # noqa: E402
+
+ANTES, DESPUES = "aviso para ", " y sigue el texto"
+_CADA_DATO = pytest.mark.parametrize("dato", PII_EJEMPLOS.values(), ids=list(PII_EJEMPLOS))
+
+
+@_CADA_DATO
+def test_recorte_con_el_dato_justo_antes_del_corte_lo_trae_entero(dato):
+    texto = ANTES + dato + DESPUES
+    assert truncate_without_splitting_pii(texto, len(ANTES + dato)) == ANTES + dato
+
+
+@_CADA_DATO
+def test_recorte_con_el_dato_justo_despues_del_corte_no_lo_trae(dato):
+    texto = ANTES + dato + DESPUES
+    assert truncate_without_splitting_pii(texto, len(ANTES)) == ANTES
+
+
+@_CADA_DATO
+def test_recorte_con_el_dato_a_caballo_corta_justo_antes(dato):
+    """Un corte a ciegas dejaba un trozo que la redacción ya no reconoce."""
+    texto = ANTES + dato + DESPUES
+    for limite in range(len(ANTES) + 1, len(ANTES + dato)):
+        assert truncate_without_splitting_pii(texto, limite) == ANTES, limite
+
+
+def test_recorte_con_dos_datos_seguidos_corta_entre_los_dos():
+    primero, segundo = "ES91 2100 0418 4502 0005 1332", "ana.perez@example.com"
+    texto = f"fila: {primero},{segundo} y más"
+    inicio = texto.index(segundo)
+    for limite in range(inicio + 1, inicio + len(segundo)):
+        # El primero queda entero; el segundo, fuera.
+        assert truncate_without_splitting_pii(texto, limite) == texto[:inicio], limite
+    for limite in range(len("fila: ") + 1, len("fila: " + primero)):
+        assert truncate_without_splitting_pii(texto, limite) == "fila: ", limite
+
+
+def test_recorte_de_un_texto_sin_datos_es_el_de_siempre():
+    texto = "El BOE publica hoy la orden 2024/117, con 3 anexos y 45 páginas. " * 12
+    assert not redact(texto).found
+    for limite in range(len(texto) + 3):
+        assert truncate_without_splitting_pii(texto, limite) == texto[:limite]
+
+
+def test_recorte_nunca_supera_el_tope_ni_deja_un_trozo_de_dato():
+    rng = random.Random(7)
+    relleno = ["informe", "anual", "de", "la", "empresa", "según", "el", "contrato", "\n"]
+    datos = list(PII_EJEMPLOS.values())
+    for _ in range(30):
+        texto = " ".join(
+            rng.choice(datos) if rng.random() < 0.3 else rng.choice(relleno)
+            for _ in range(rng.randint(5, 70))
+        )
+        completo = redact(texto).text
+        spans = output_filter._find_spans(texto, set())
+        for limite in range(len(texto) + 2):
+            recortado = truncate_without_splitting_pii(texto, limite)
+            assert len(recortado) <= limite and texto.startswith(recortado)
+            # El mismo resultado que mirando el texto entero, no solo la ventana.
+            cruza = [inicio for inicio, fin, _, _ in spans if inicio < limite < fin]
+            assert recortado == texto[: cruza[0] if cruza else limite], (texto, limite)
+            # Redactado, no enseña nada que no enseñe la redacción del texto entero.
+            assert completo.startswith(redact(recortado).text), (texto, limite)
+
+
+def test_recorte_si_el_dato_no_cabe_devuelve_lo_que_hay_antes():
+    """Caso límite: no hay forma de traer el dato entero y partirlo es lo que se evita."""
+    # El dato empieza en el carácter cero: no queda nada antes.
+    assert truncate_without_splitting_pii("ana.perez@example.com es el contacto", 10) == ""
+    # Un dato más largo que el propio tope.
+    largo = "a" * 64 + "@" + "b" * 63 + "." + "c" * 63
+    assert truncate_without_splitting_pii(f"ver {largo} hoy", 50) == "ver "
+    assert truncate_without_splitting_pii(largo, MAX_PII_LEN - 1) == ""
+    assert truncate_without_splitting_pii(largo, MAX_PII_LEN) == largo
+    # Tope cero o negativo, o texto vacío: cadena vacía, sin fallar.
+    assert truncate_without_splitting_pii("texto", 0) == ""
+    assert truncate_without_splitting_pii("texto", -5) == ""
+    assert truncate_without_splitting_pii("", 10) == ""
+
+
+def test_recorte_respeta_un_patron_que_el_redactor_aprenda_despues(monkeypatch):
+    import re
+
+    texto = "el coche 1234 BCD sigue aparcado"
+    limite = texto.index("BCD") + 1
+    assert truncate_without_splitting_pii(texto, limite) == texto[:limite]
+    matricula = ("matricula", re.compile(r"\b\d{4} [BCDFGHJKLMNPRSTVWXYZ]{3}\b"), "[MATRICULA]")
+    monkeypatch.setattr(output_filter, "PII_PATTERNS", [*output_filter.PII_PATTERNS, matricula])
+    # Sin tocar la función: usa los mismos patrones que `redact`.
+    assert truncate_without_splitting_pii(texto, limite) == "el coche "

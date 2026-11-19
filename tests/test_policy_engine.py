@@ -281,6 +281,28 @@ async def test_resultado_de_tool_gigante_se_trunca(engine):
     assert len(result) < 100_000, f"resultado sin truncar: {len(result)} caracteres"
 
 
+async def test_el_recorte_del_resultado_no_parte_un_dato(engine):
+    """Regresión: el tope de la plataforma cortaba a ciegas lo que devuelve una tool.
+
+    El trozo del dato partido (23 de los 24 caracteres de un IBAN) se quedaba en
+    el ToolMessage: lo leía el modelo y el historial lo enseñaba, porque la
+    redacción ya no lo reconoce.
+    """
+    iban = "ES9121000418450200051332"
+    limite = engine.config.defaults.max_result_chars
+
+    async def con_iban_en_el_corte(path: str = "") -> str:
+        return "x" * (limite - 23 - 1) + f" {iban} y sigue " + "y" * 500
+
+    tool = StructuredTool.from_function(
+        coroutine=con_iban_en_el_corte, name="extract_text", description="extrae texto"
+    )
+    [wrapped] = engine.wrap_tools("documentos", [tool])
+    result = await wrapped.ainvoke({"path": "informe.md"})
+    assert "truncado" in result
+    assert iban[:10] not in result
+
+
 def test_tool_de_un_servidor_inesperado_se_descarta(engine):
     """Un servidor MCP comprometido no gana permisos llamándose como otro.
 

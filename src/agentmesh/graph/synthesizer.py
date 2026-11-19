@@ -12,7 +12,12 @@ import logging
 from typing import Any
 
 from agentmesh.config import Settings
-from agentmesh.guardrails.output_filter import moderate, neutralize_markdown_images, redact
+from agentmesh.guardrails.output_filter import (
+    moderate,
+    neutralize_markdown_images,
+    redact,
+    truncate_without_splitting_pii,
+)
 from agentmesh.llm import acomplete
 
 logger = logging.getLogger(__name__)
@@ -43,11 +48,18 @@ def _format_artifacts(artifacts: dict[str, Any], *, redactar: bool = False) -> s
     un IBAN, teléfono o email partido por el corte dejaba de casar con su
     patrón, la redacción final de ``synthesize`` ya no lo veía y salía casi
     entero; y como redactar puede alargar el texto, el tope se aplica a lo ya
-    redactado. El prompt del LLM se construye sin ``redactar``, como antes.
+    redactado.
+
+    El prompt del LLM se construye sin ``redactar``: el modelo recibe los datos
+    reales, pero el recorte no parte ninguno. El trozo de un dato a caballo del
+    corte llegaba al modelo, que podía repetirlo en la respuesta, donde la
+    redacción ya no lo reconoce.
     """
 
     def acotado(texto: str) -> str:
-        return (redact(texto).text if redactar else texto)[:2000]
+        if redactar:
+            return redact(texto).text[:2000]
+        return truncate_without_splitting_pii(texto, 2000)
 
     if not artifacts:
         return "(sin resultados de tools en este turno)"
