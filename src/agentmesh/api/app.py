@@ -229,8 +229,12 @@ def create_app(
                 raise
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Error ejecutando el grafo")
+                # El texto de la excepción puede llevar datos del turno (un
+                # email, un teléfono) y salía tal cual: pasa por el mismo
+                # redactor que el resto del SSE. El motivo se conserva para
+                # quien depura; la traza completa queda en el log.
                 with contextlib.suppress(asyncio.QueueFull):
-                    queue.put_nowait(sse_event("error", {"detail": str(exc)}))
+                    queue.put_nowait(sse_event("error", {"detail": redact(str(exc)).text}))
             finally:
                 with contextlib.suppress(asyncio.QueueFull):
                     queue.put_nowait(None)

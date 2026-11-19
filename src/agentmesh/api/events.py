@@ -11,8 +11,9 @@ Eventos emitidos (campo ``event`` del SSE, con ``data`` JSON):
   hay respuesta final y la prosa intermedia de los agentes no lo es.
 - ``cancelled`` / ``error``: terminaciones anómalas.
 
-La capa 3 (redacción de PII) se aplica a ``token``, ``tool_call`` y
-``tool_result``. Los tokens NO se redactan chunk a chunk: un email o un
+La capa 3 (redacción de PII) se aplica a ``token``, ``tool_call``,
+``tool_result`` y al ``detail`` de ``error`` (el texto de la excepción, que
+emite ``app.py``). Los tokens NO se redactan chunk a chunk: un email o un
 IBAN partido entre dos chunks («ana.perez@exam» + «ple.com») llegaba al
 cliente en claro porque ninguna mitad casa con el patrón. Se pasan por un
 ``StreamingRedactor`` que retiene la cola justa para que ningún patrón
