@@ -3,6 +3,7 @@
 import json
 from types import SimpleNamespace
 
+import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 
 from agentmesh.api.events import redact_args, stream_graph_events
@@ -189,3 +190,47 @@ async def test_un_turno_completo_sigue_llevando_la_respuesta_del_sintetizador():
     ))
     assert eventos[-1] == ("done", {"final": respuesta, "interrupted": False})
     assert _sin_pii(eventos)
+
+
+class GrafoConResultado:
+    """Una tool devuelve ``contenido`` y el turno sigue."""
+
+    def __init__(self, contenido: str) -> None:
+        self.contenido = contenido
+
+    async def astream(self, graph_input, config, stream_mode=None):
+        yield ("updates", {"documentos": {"messages": [
+            ToolMessage(content=self.contenido, tool_call_id="c1", name="extract_text"),
+        ]}})
+
+
+async def _tool_result(contenido: str) -> str:
+    eventos = await _eventos(GrafoConResultado(contenido))
+    [resultado] = [d for nombre, d in eventos if nombre == "tool_result"]
+    return resultado["content"]
+
+
+@pytest.mark.parametrize(
+    ("dato", "visibles", "marca"),
+    [(IBAN, 23, "[IBAN-REDACTADO]"), (TELEFONO, 10, "[TELEFONO-REDACTADO]"),
+     (EMAIL, 10, "[EMAIL-REDACTADO]")],
+)
+async def test_un_dato_partido_por_el_recorte_del_tool_result_sale_redactado(
+    dato, visibles, marca
+):
+    """Regresión: se recortaba a 2000 ANTES de redactar.
+
+    El trozo que quedaba dentro del corte ya no casaba con su patrón y salía
+    en claro: 23 de los 24 caracteres de un IBAN, «612 345 67» de un teléfono.
+    """
+    relleno = "x" * (2000 - visibles - 1) + " "
+    contenido = await _tool_result(relleno + dato + " y sigue")
+    assert dato[:visibles] not in contenido
+    assert contenido == (relleno + marca + " y sigue")[:2000]
+
+
+async def test_el_tool_result_no_supera_el_tope_aunque_la_redaccion_lo_alargue():
+    """«[TELEFONO-REDACTADO]» ocupa más que un teléfono: el tope va sobre lo redactado."""
+    contenido = await _tool_result("612345678 " * 300)
+    assert len(contenido) == 2000
+    assert "612345678" not in contenido

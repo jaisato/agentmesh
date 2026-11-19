@@ -1,5 +1,7 @@
 """Sintetizador: degradación sin LLM, cita de tools y filtro de salida."""
 
+import pytest
+
 from agentmesh.config import Settings
 from agentmesh.graph import synthesizer as modulo
 from agentmesh.graph.synthesizer import deterministic_summary, synthesize
@@ -69,3 +71,35 @@ async def test_la_respuesta_final_no_lleva_imagenes_markdown_activas():
     texto = await synthesize("resume el informe", artifacts, Settings(), use_llm=False)
     assert "![" not in texto
     assert "atacante.example" in texto  # se ve como texto, no se descarga
+
+
+@pytest.mark.parametrize(
+    ("dato", "visibles", "marca"),
+    [("ES9121000418450200051332", 23, "[IBAN-REDACTADO]"),
+     ("612 345 678", 10, "[TELEFONO-REDACTADO]"),
+     ("ana.perez@example.com", 10, "[EMAIL-REDACTADO]")],
+)
+async def test_un_dato_partido_por_el_recorte_no_sale_en_el_resumen_sin_llm(
+    dato, visibles, marca
+):
+    """Regresión: cada resultado se recortaba a 2000 ANTES de redactar la respuesta.
+
+    El trozo del dato que quedaba dentro del corte ya no casaba con su patrón
+    y la respuesta final lo llevaba en claro.
+    """
+    contenido = "x" * (2000 - visibles - 1) + " " + dato + " y sigue"
+    artifacts = {"documentos": [{"tool": "extract_text", "content": contenido}]}
+    texto = await synthesize("resume el documento", artifacts, Settings(), use_llm=False)
+    assert dato[:visibles] not in texto
+    assert marca[:visibles] in texto
+
+
+async def test_cada_resultado_del_resumen_sin_llm_respeta_el_tope_ya_redactado():
+    """El tope de 2000 por resultado va sobre el texto redactado, que puede ser más largo."""
+    async def resumen(contenido: str) -> str:
+        artifacts = {"datos": [{"tool": "buscar", "content": contenido}]}
+        return await synthesize("p", artifacts, Settings(), use_llm=False)
+
+    lleno = await resumen("612345678 " * 300)
+    assert len(lleno) - len(await resumen("")) == 2000
+    assert "612345678" not in lleno

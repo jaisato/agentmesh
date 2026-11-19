@@ -149,7 +149,12 @@ async def stream_graph_events(
                         "tool_result",
                         {
                             "tool": getattr(message, "name", None) or "tool",
-                            "content": redact(str(message.content)[:2000]).text,
+                            # Redactar ANTES de recortar. Al revés, un IBAN,
+                            # teléfono o email partido por el corte dejaba de
+                            # casar con su patrón y salía casi entero; y como
+                            # redactar puede alargar el texto, el tope se
+                            # aplica a lo ya redactado.
+                            "content": redact(str(message.content)).text[:2000],
                         },
                     )
 
