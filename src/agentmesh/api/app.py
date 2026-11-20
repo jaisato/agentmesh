@@ -45,6 +45,7 @@ from agentmesh.api.tokens import issue_approval_token
 from agentmesh.approvals import approved_message, normalize_edits
 from agentmesh.config import Settings, get_settings
 from agentmesh.guardrails.audit import AuditLog
+from agentmesh.guardrails.output_filter import redact
 
 logger = logging.getLogger(__name__)
 
@@ -228,8 +229,12 @@ def create_app(
                 raise
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Error ejecutando el grafo")
+                # El texto de la excepción puede llevar datos del turno (un
+                # email, un teléfono) y salía tal cual: pasa por el mismo
+                # redactor que el resto del SSE. El motivo se conserva para
+                # quien depura; la traza completa queda en el log.
                 with contextlib.suppress(asyncio.QueueFull):
-                    queue.put_nowait(sse_event("error", {"detail": str(exc)}))
+                    queue.put_nowait(sse_event("error", {"detail": redact(str(exc)).text}))
             finally:
                 with contextlib.suppress(asyncio.QueueFull):
                     queue.put_nowait(None)
@@ -303,6 +308,12 @@ def create_app(
             # respuesta en el chat.
             if (getattr(message, "additional_kwargs", None) or {}).get("am_internal"):
                 continue
+            # Un resultado de tool es dato externo (destinatarios de un borrador,
+            # emails o teléfonos de un documento): el evento SSE `tool_result` ya
+            # lo entrega redactado, y el historial lo devolvía en claro a quien
+            # lo pidiera después. La respuesta del sintetizador ya llega redactada.
+            if role == "tool":
+                content = redact(content).text
             messages.append(
                 HistoryMessage(role=role, content=content,
                                tool=getattr(message, "name", None) if role == "tool" else None)

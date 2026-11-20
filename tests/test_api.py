@@ -128,6 +128,32 @@ def test_chat_streamea_eventos_tipados():
     assert interrupt["tool"] == "send_email"
 
 
+class GrafoQueFalla(FakeGraph):
+    """El grafo revienta a mitad de turno con datos personales en el mensaje."""
+
+    async def astream(self, graph_input, config, stream_mode=None):
+        yield ("updates", {"supervisor": {"route": "comunicaciones"}})
+        raise RuntimeError(
+            "no se pudo guardar el turno de ana.perez@example.com (tel. 612 345 678) "
+            "en http://db.interna:5432"
+        )
+
+
+def test_el_evento_error_redacta_los_datos_personales_del_detalle():
+    """Regresión: `error.detail` era `str(exc)` tal cual, sin pasar por la redacción."""
+    with make_client(GrafoQueFalla()) as client:
+        with client.stream("POST", "/chat", json={"message": "hola"}) as response:
+            events = parse_sse(response.iter_lines())
+    assert [name for name, _ in events] == ["session", "node", "error"]
+    detalle = dict(events)["error"]["detail"]
+    assert "ana.perez@example.com" not in detalle and "612 345 678" not in detalle
+    # Quien depura conserva el motivo: solo cambia el dato personal.
+    assert detalle == (
+        "no se pudo guardar el turno de [EMAIL-REDACTADO] (tel. [TELEFONO-REDACTADO]) "
+        "en http://db.interna:5432"
+    )
+
+
 def test_approve_emite_token_hmac_valido_y_reanuda():
     graph = FakeGraph(snap=snapshot(interrupt=APPROVAL_INTERRUPT, next_nodes=("comunicaciones",)))
     with make_client(graph) as client:
@@ -242,6 +268,27 @@ def test_history_mapea_roles_e_interrupt():
     roles = [m["role"] for m in data["messages"]]
     assert roles == ["user", "assistant", "tool"]
     assert data["pending_interrupt"]["type"] == "approval"
+
+
+def test_history_redacta_pii_de_los_resultados_de_tools():
+    """Como el evento SSE `tool_result`: el historial no devuelve la PII en claro."""
+    messages = [
+        HumanMessage(content="manda el informe a ana.perez@example.com"),
+        ToolMessage(
+            content="Borrador d-1 para ana.perez@example.com (tel. 612 345 678)",
+            tool_call_id="c1",
+            name="draft_email",
+        ),
+    ]
+    with make_client(FakeGraph(snap=snapshot(messages=messages))) as client:
+        data = client.get("/sessions/t1/history").json()
+    tool = data["messages"][1]
+    assert tool["tool"] == "draft_email"
+    assert "ana.perez@example.com" not in tool["content"]
+    assert "612 345 678" not in tool["content"]
+    assert "[EMAIL-REDACTADO]" in tool["content"] and "[TELEFONO-REDACTADO]" in tool["content"]
+    # Lo que escribió el propio usuario se le devuelve tal cual.
+    assert data["messages"][0]["content"] == "manda el informe a ana.perez@example.com"
 
 
 def test_sessions_vacio_sin_checkpointer():

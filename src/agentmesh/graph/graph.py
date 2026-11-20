@@ -46,6 +46,7 @@ from agentmesh.graph.state import (
 from agentmesh.graph.synthesizer import synthesize
 from agentmesh.guardrails.audit import AuditLog
 from agentmesh.guardrails.input_filter import analyze
+from agentmesh.guardrails.output_filter import truncate_without_splitting_pii
 from agentmesh.guardrails.policy_engine import (
     PolicyEngine,
     ToolCallBudget,
@@ -102,7 +103,10 @@ def _briefing(state: AgentMeshState, agente: str) -> str:
         for item in items if isinstance(items, list) else [items]:
             tool = item.get("tool", "?") if isinstance(item, dict) else "?"
             contenido = str(item.get("content", "") if isinstance(item, dict) else item)
-            lineas.append(f"- [{tool}] {contenido[:600]}")
+            # Sin partir un dato: el trozo de un IBAN o un email a caballo del
+            # corte llegaba al agente, que podía repetirlo sin que la redacción
+            # de salida lo reconociera.
+            lineas.append(f"- [{tool}] {truncate_without_splitting_pii(contenido, 600)}")
     if not lineas:
         return peticion
     datos = "\n".join(lineas[:12])
@@ -337,8 +341,13 @@ async def build_graph(
                 if isinstance(m, AIMessage):
                     m.additional_kwargs = {**(m.additional_kwargs or {}),
                                            "am_internal": True}
+            # Sin partir un dato: de aquí beben el encargo a los demás agentes,
+            # el supervisor y el sintetizador, y el resumen sin LLM (que redacta
+            # y luego recorta) llegaba hasta este corte en documentos cargados
+            # de datos personales.
             artifacts = [
-                {"tool": message.name or "tool", "content": str(message.content)[:4000]}
+                {"tool": message.name or "tool",
+                 "content": truncate_without_splitting_pii(str(message.content), 4000)}
                 for message in new_messages
                 if isinstance(message, ToolMessage)
             ]

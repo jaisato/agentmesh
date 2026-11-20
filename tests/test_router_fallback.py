@@ -144,3 +144,34 @@ async def test_el_llm_manda_cuando_el_dominio_si_encaja(monkeypatch):
         "Redacta un email a equipo@example.com", Settings(), use_llm=True
     )
     assert decision.agent == "comunicaciones"
+
+
+IBAN = "ES9121000418450200051332"
+
+
+async def test_el_prompt_del_router_no_lleva_un_dato_partido(monkeypatch):
+    """El resumen recorta a 200 cada resultado: un dato a caballo se queda fuera entero."""
+    visto = {}
+
+    async def captura(messages, *args, **kwargs):
+        visto["prompt"] = messages[1]["content"]
+        return '{"agent": "synthesize", "reason": "todo resuelto"}'
+
+    monkeypatch.setattr(supervisor, "acomplete", captura)
+    contenido = "Contacto: ana.perez@example.com. "
+    contenido += "x" * (200 - len(contenido) - 23 - 1) + f" {IBAN} y sigue"
+    artifacts = {"documentos": [{"tool": "extract_text", "content": contenido}]}
+    await supervisor.route(
+        "resume el documento", Settings(), artifacts=artifacts, visited=["documentos"]
+    )
+    assert IBAN[:10] not in visto["prompt"]
+    # Lo que cabe entero llega al modelo tal cual: lo que lee no se redacta.
+    assert "ana.perez@example.com" in visto["prompt"]
+
+
+def test_el_tope_total_del_resumen_tampoco_parte_un_dato():
+    artifacts = {"datos": [{"tool": "buscar", "content": f"cuenta {IBAN} del cliente"}]}
+    entero = supervisor._artifacts_summary(artifacts)
+    for limite in range(entero.index(IBAN) + 1, entero.index(IBAN) + len(IBAN)):
+        resumen = supervisor._artifacts_summary(artifacts, limit=limite)
+        assert resumen == entero[: entero.index(IBAN)], limite

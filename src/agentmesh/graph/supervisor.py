@@ -16,6 +16,7 @@ from typing import Any, Literal
 from pydantic import BaseModel
 
 from agentmesh.config import Settings
+from agentmesh.guardrails.output_filter import truncate_without_splitting_pii
 from agentmesh.llm import acomplete
 
 logger = logging.getLogger(__name__)
@@ -150,9 +151,10 @@ def _artifacts_summary(artifacts: dict[str, Any] | None, limit: int = 1200) -> s
         for item in items if isinstance(items, list) else [items]:
             tool = item.get("tool", "?") if isinstance(item, dict) else "?"
             content = str(item.get("content", "") if isinstance(item, dict) else item)
-            lines.append(f"- [{agent}/{tool}] {content[:200]}")
+            # Los dos recortes, sin partir un dato: el trozo llegaba al router.
+            lines.append(f"- [{agent}/{tool}] {truncate_without_splitting_pii(content, 200)}")
     summary = "\n".join(lines)
-    return summary[:limit]
+    return truncate_without_splitting_pii(summary, limit)
 
 
 async def route(

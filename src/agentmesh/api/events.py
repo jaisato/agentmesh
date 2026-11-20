@@ -6,11 +6,14 @@ Eventos emitidos (campo ``event`` del SSE, con ``data`` JSON):
 - ``tool_call``: el LLM ha decidido invocar una tool (nombre + args).
 - ``tool_result``: resultado devuelto por una tool.
 - ``interrupt``: el grafo se pausó (aprobación o aclaración) — payload HITL.
-- ``done``: turno terminado; incluye la respuesta final si la hay.
+- ``done``: turno terminado; incluye la respuesta final si la hay. Si el
+  turno quedó pausado (hubo ``interrupt``), ``final`` va vacío: todavía no
+  hay respuesta final y la prosa intermedia de los agentes no lo es.
 - ``cancelled`` / ``error``: terminaciones anómalas.
 
-La capa 3 (redacción de PII) se aplica a ``token``, ``tool_call`` y
-``tool_result``. Los tokens NO se redactan chunk a chunk: un email o un
+La capa 3 (redacción de PII) se aplica a ``token``, ``tool_call``,
+``tool_result`` y al ``detail`` de ``error`` (el texto de la excepción, que
+emite ``app.py``). Los tokens NO se redactan chunk a chunk: un email o un
 IBAN partido entre dos chunks («ana.perez@exam» + «ple.com») llegaba al
 cliente en claro porque ninguna mitad casa con el patrón. Se pasan por un
 ``StreamingRedactor`` que retiene la cola justa para que ningún patrón
@@ -147,10 +150,22 @@ async def stream_graph_events(
                         "tool_result",
                         {
                             "tool": getattr(message, "name", None) or "tool",
-                            "content": redact(str(message.content)[:2000]).text,
+                            # Redactar ANTES de recortar. Al revés, un IBAN,
+                            # teléfono o email partido por el corte dejaba de
+                            # casar con su patrón y salía casi entero; y como
+                            # redactar puede alargar el texto, el tope se
+                            # aplica a lo ya redactado.
+                            "content": redact(str(message.content)).text[:2000],
                         },
                     )
 
     for event in tokens.flush():
         yield event
-    yield sse_event("done", {"final": final_text, "interrupted": interrupted})
+    # Un turno PAUSADO todavía no tiene respuesta final. `final_text` sería la
+    # última prosa intermedia de un agente, que no pasa por el sintetizador:
+    # llegaba aquí sin redactar (email y teléfono en claro) aunque los `token`
+    # del mismo texto salen redactados, y la UI la pintaba. Va vacío, igual
+    # que en el camino sin streaming (`_ejecutar` en app.py).
+    yield sse_event(
+        "done", {"final": "" if interrupted else final_text, "interrupted": interrupted}
+    )

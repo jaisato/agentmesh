@@ -12,7 +12,12 @@ import logging
 from typing import Any
 
 from agentmesh.config import Settings
-from agentmesh.guardrails.output_filter import moderate, neutralize_markdown_images, redact
+from agentmesh.guardrails.output_filter import (
+    moderate,
+    neutralize_markdown_images,
+    redact,
+    truncate_without_splitting_pii,
+)
 from agentmesh.llm import acomplete
 
 logger = logging.getLogger(__name__)
@@ -35,7 +40,27 @@ No inventes datos ni nombres de tool que no estén en los resultados. Si no se e
 ninguna tool, limítate a responder con lo que sabes y a decir qué haría falta."""
 
 
-def _format_artifacts(artifacts: dict[str, Any]) -> str:
+def _format_artifacts(artifacts: dict[str, Any], *, redactar: bool = False) -> str:
+    """Resultados de las tools, cada uno acotado a 2000 caracteres.
+
+    ``redactar`` es para el texto que va directo al usuario (el resumen sin
+    LLM): cada resultado se redacta ANTES de recortarlo. Recortando primero,
+    un IBAN, teléfono o email partido por el corte dejaba de casar con su
+    patrón, la redacción final de ``synthesize`` ya no lo veía y salía casi
+    entero; y como redactar puede alargar el texto, el tope se aplica a lo ya
+    redactado.
+
+    El prompt del LLM se construye sin ``redactar``: el modelo recibe los datos
+    reales, pero el recorte no parte ninguno. El trozo de un dato a caballo del
+    corte llegaba al modelo, que podía repetirlo en la respuesta, donde la
+    redacción ya no lo reconoce.
+    """
+
+    def acotado(texto: str) -> str:
+        if redactar:
+            return redact(texto).text[:2000]
+        return truncate_without_splitting_pii(texto, 2000)
+
     if not artifacts:
         return "(sin resultados de tools en este turno)"
     lines: list[str] = []
@@ -44,16 +69,15 @@ def _format_artifacts(artifacts: dict[str, Any]) -> str:
         for item in items if isinstance(items, list) else [items]:
             if isinstance(item, dict):
                 tool = item.get("tool", "?")
-                content = str(item.get("content", ""))[:2000]
-                lines.append(f"- [{tool}] {content}")
+                lines.append(f"- [{tool}] {acotado(str(item.get('content', '')))}")
             else:
-                lines.append(f"- {str(item)[:2000]}")
+                lines.append(f"- {acotado(str(item))}")
     return "\n".join(lines)
 
 
 def deterministic_summary(question: str, artifacts: dict[str, Any]) -> str:
     """Respuesta de emergencia sin LLM: lista los resultados citando tools."""
-    body = _format_artifacts(artifacts)
+    body = _format_artifacts(artifacts, redactar=True)
     return (
         "He recopilado los siguientes resultados de los agentes "
         "(respuesta generada sin LLM):\n\n"

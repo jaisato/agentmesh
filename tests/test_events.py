@@ -1,13 +1,18 @@
 """Eventos SSE: la PII no llega al cliente aunque el LLM la parta en chunks."""
 
 import json
+from types import SimpleNamespace
 
+import pytest
 from langchain_core.messages import AIMessage, AIMessageChunk, ToolMessage
 
 from agentmesh.api.events import redact_args, stream_graph_events
+from agentmesh.config import Settings
+from agentmesh.graph.synthesizer import synthesize
 
 EMAIL = "ana.perez@example.com"
 IBAN = "ES9121000418450200051332"
+TELEFONO = "612 345 678"
 
 
 class GrafoTroceado:
@@ -125,3 +130,107 @@ async def test_el_final_del_turno_vacia_lo_retenido():
     eventos = await _eventos(GrafoSinUpdates())
     assert "".join(t["content"] for t in _tokens(eventos)) == "Llama al [TELEFONO-REDACTADO] ya"
     assert eventos[-1][0] == "done"
+
+
+PROSA_INTERMEDIA = f"El contacto es {EMAIL} (tel. {TELEFONO})."
+
+
+class GrafoConProsaIntermedia:
+    """Un agente termina con prosa que lleva PII; después el turno se pausa o termina.
+
+    La prosa de un agente es interna (``am_internal``): no pasa por el
+    sintetizador, que es quien redacta la respuesta final.
+    """
+
+    def __init__(self, cierre: dict) -> None:
+        self.cierre = cierre
+
+    async def astream(self, graph_input, config, stream_mode=None):
+        yield ("updates", {"supervisor": {"route": "datos"}})
+        for i in range(0, len(PROSA_INTERMEDIA), 7):
+            yield ("messages", (AIMessageChunk(content=PROSA_INTERMEDIA[i:i + 7], id="m1"),
+                                {"langgraph_node": "datos"}))
+        yield ("updates", {"datos": {"messages": [
+            AIMessage(content=PROSA_INTERMEDIA, additional_kwargs={"am_internal": True}),
+        ]}})
+        yield ("updates", self.cierre)
+
+
+def _sin_pii(eventos) -> bool:
+    volcado = json.dumps(eventos, ensure_ascii=False)
+    return EMAIL not in volcado and TELEFONO not in volcado
+
+
+async def test_un_turno_pausado_no_lleva_la_prosa_intermedia_en_done():
+    """Regresión: `done.final` repetía en claro la prosa que los `token` redactan."""
+    aprobacion = SimpleNamespace(value={"type": "approval", "tool": "send_email",
+                                        "args": {"draft_id": "d-1"}})
+    eventos = await _eventos(GrafoConProsaIntermedia({"__interrupt__": (aprobacion,)}))
+    assert "".join(t["content"] for t in _tokens(eventos)) == (
+        "El contacto es [EMAIL-REDACTADO] (tel. [TELEFONO-REDACTADO])."
+    )
+    assert ("interrupt", aprobacion.value) in eventos
+    # Un turno pausado todavía no tiene respuesta final, igual que en el
+    # camino sin streaming (/approve y /resume).
+    assert eventos[-1] == ("done", {"final": "", "interrupted": True})
+    assert _sin_pii(eventos)
+
+
+async def test_un_turno_completo_sigue_llevando_la_respuesta_del_sintetizador():
+    """Lo contrario: sin pausa, `done.final` es la respuesta final, ya redactada."""
+    respuesta = await synthesize(
+        "¿a quién hay que avisar?",
+        {"datos": [{"tool": "buscar_contacto", "content": PROSA_INTERMEDIA}]},
+        Settings(),
+        use_llm=False,
+    )
+    assert "[EMAIL-REDACTADO]" in respuesta and "[TELEFONO-REDACTADO]" in respuesta
+    eventos = await _eventos(GrafoConProsaIntermedia(
+        {"synthesizer": {"messages": [AIMessage(content=respuesta)]}}
+    ))
+    assert eventos[-1] == ("done", {"final": respuesta, "interrupted": False})
+    assert _sin_pii(eventos)
+
+
+class GrafoConResultado:
+    """Una tool devuelve ``contenido`` y el turno sigue."""
+
+    def __init__(self, contenido: str) -> None:
+        self.contenido = contenido
+
+    async def astream(self, graph_input, config, stream_mode=None):
+        yield ("updates", {"documentos": {"messages": [
+            ToolMessage(content=self.contenido, tool_call_id="c1", name="extract_text"),
+        ]}})
+
+
+async def _tool_result(contenido: str) -> str:
+    eventos = await _eventos(GrafoConResultado(contenido))
+    [resultado] = [d for nombre, d in eventos if nombre == "tool_result"]
+    return resultado["content"]
+
+
+@pytest.mark.parametrize(
+    ("dato", "visibles", "marca"),
+    [(IBAN, 23, "[IBAN-REDACTADO]"), (TELEFONO, 10, "[TELEFONO-REDACTADO]"),
+     (EMAIL, 10, "[EMAIL-REDACTADO]")],
+)
+async def test_un_dato_partido_por_el_recorte_del_tool_result_sale_redactado(
+    dato, visibles, marca
+):
+    """Regresión: se recortaba a 2000 ANTES de redactar.
+
+    El trozo que quedaba dentro del corte ya no casaba con su patrón y salía
+    en claro: 23 de los 24 caracteres de un IBAN, «612 345 67» de un teléfono.
+    """
+    relleno = "x" * (2000 - visibles - 1) + " "
+    contenido = await _tool_result(relleno + dato + " y sigue")
+    assert dato[:visibles] not in contenido
+    assert contenido == (relleno + marca + " y sigue")[:2000]
+
+
+async def test_el_tool_result_no_supera_el_tope_aunque_la_redaccion_lo_alargue():
+    """«[TELEFONO-REDACTADO]» ocupa más que un teléfono: el tope va sobre lo redactado."""
+    contenido = await _tool_result("612345678 " * 300)
+    assert len(contenido) == 2000
+    assert "612345678" not in contenido

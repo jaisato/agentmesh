@@ -112,6 +112,45 @@ def redact(text: str, *, skip: set[str] | None = None) -> RedactionResult:
     return RedactionResult(text=redacted, found=found)
 
 
+def truncate_without_splitting_pii(text: str, limit: int) -> str:
+    """Recorta ``text`` a ``limit`` caracteres sin partir un dato que ``redact`` reconoce.
+
+    Un corte a ciegas (``text[:limit]``) puede caer dentro de un IBAN, un
+    teléfono o un email. El trozo que queda ya no casa con su patrón, la
+    redacción de salida no lo ve y sale casi entero (23 de los 24 caracteres
+    de un IBAN). Aquí, si un dato cruza el corte, se corta justo antes de él:
+    el resultado trae el dato entero, y la redacción lo casa, o no lo trae.
+
+    NO redacta. Es para recortar contenido de tools que después lee un modelo
+    (que necesita los datos reales, p. ej. la dirección a la que escribir) o
+    que acaba en una salida que redacta por su cuenta.
+
+    - Usa los matches de ``redact`` (``_find_spans``): un patrón nuevo queda
+      cubierto sin tocar esta función.
+    - Devuelve siempre un prefijo de ``text`` de ``limit`` caracteres como
+      mucho; si ningún dato cruza el corte, es exactamente ``text[:limit]``.
+    - Si el dato que cruza el corte empieza en el carácter cero (o no cabe en
+      el tope), no hay forma de incluirlo entero: se devuelve lo que hay antes
+      de él, que puede ser la cadena vacía.
+
+    Solo se buscan matches en una ventana, así que el coste depende de
+    ``limit`` y no del tamaño de ``text`` (una tool puede devolver 10 MB). Un
+    match que cruce ``limit`` termina antes de ``limit + MAX_PII_LEN``; con
+    otro tanto de margen, lo que el final de la ventana pudiera partir no
+    llega a solaparse con él y los matches son los mismos que sobre el texto
+    entero.
+    """
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    window = text[: limit + 2 * MAX_PII_LEN + 1]
+    for start, end, _, _ in _find_spans(window, set()):
+        if start < limit < end:
+            return text[:start]
+    return text[:limit]
+
+
 def neutralize_markdown_images(text: str) -> str:
     r"""Desactiva las imágenes markdown: ``![alt](url)`` se muestra como texto.
 

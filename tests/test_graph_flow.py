@@ -424,3 +424,84 @@ async def test_la_prosa_del_agente_se_marca_como_interna(engine):
         and not (m.additional_kwargs or {}).get("am_internal")
     ]
     assert len(visibles) == 1, f"hay {len(visibles)} respuestas visibles, esperaba solo la final"
+
+
+IBAN = "ES9121000418450200051332"
+
+
+class DocumentoFlowModel(GenericFakeChatModel):
+    """Fake determinista: extract_text -> respuesta."""
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        if "extract_text" not in _tools_del_turno(messages):
+            message = AIMessage(content="", tool_calls=[{
+                "name": "extract_text", "id": "c1", "type": "tool_call",
+                "args": {"path": "clientes.csv"},
+            }])
+        else:
+            message = AIMessage(content="Texto extraído.")
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+
+async def test_un_dato_partido_por_el_recorte_del_estado_no_llega_a_la_respuesta(engine):
+    """Regresión: el estado guardaba los primeros 4000 caracteres de cada resultado
+    cortando a ciegas.
+
+    En un documento tan cargado de datos personales que la redacción lo deja en
+    menos de la mitad, el resumen sin LLM (2000 caracteres ya redactados) llega
+    hasta ese corte: salían 23 de los 24 caracteres del IBAN partido.
+    """
+    from agentmesh.guardrails.input_filter import wrap_external_content
+
+    # La política envuelve la salida de extract_text: el IBAN tiene que caer en el
+    # carácter 4000 del contenido YA envuelto, que es lo que se guarda en el estado.
+    prefijo = wrap_external_content("§", "tool:extract_text").index("§")
+    linea = "ES91 2100 0418 4502 0005 1332,nombre.apellido.largo@empresa-muy-larga.example.com\n"
+    hueco = 4000 - prefijo - 23 - 1
+    cuerpo = (linea * 60)[:hueco].rsplit("\n", 1)[0].ljust(hueco, "\n")
+    documento = f"{cuerpo} {IBAN} y sigue."
+
+    async def extract_text(path: str) -> str:
+        return documento
+
+    tools = {name: [] for name in ("datos", "documentos", "comunicaciones", "codigo")}
+    tools["documentos"] = [StructuredTool.from_function(
+        coroutine=extract_text, name="extract_text", description="extrae texto")]
+    graph = await build_graph(
+        settings=Settings(),
+        llm=DocumentoFlowModel(messages=iter([])),
+        tools_by_agent=tools,
+        policy=engine,
+        checkpointer=InMemorySaver(),
+        use_llm_router=False,
+        use_llm_synth=False,
+    )
+    final = await graph.ainvoke(
+        {"messages": [("user", "Extrae el texto del documento clientes.csv")]},
+        {"configurable": {"thread_id": "t-denso"}},
+    )
+    respuesta = str(final["messages"][-1].content)
+    assert "[IBAN-REDACTADO]" in respuesta and "[EMAIL-REDACTADO]" in respuesta
+    assert IBAN[:10] not in respuesta
+    [guardado] = final["artifacts"]["documentos"]
+    assert len(guardado["content"]) <= 4000
+    assert IBAN[:10] not in guardado["content"]
+
+
+def test_el_encargo_a_un_agente_no_lleva_un_dato_partido():
+    """El encargo recorta a 600 cada resultado: un dato a caballo se queda fuera entero."""
+    from agentmesh.graph.graph import _briefing
+
+    contenido = "Contacto: ana.perez@example.com. "
+    contenido += "x" * (600 - len(contenido) - 23 - 1) + f" {IBAN} y sigue"
+    state = {
+        "messages": [HumanMessage(content="manda el resumen al equipo")],
+        "artifacts": {"documentos": [{"tool": "extract_text", "content": contenido}]},
+    }
+    encargo = _briefing(state, "comunicaciones")
+    assert IBAN[:10] not in encargo
+    # Lo que cabe entero llega al agente tal cual: lo que lee el modelo no se redacta.
+    assert "ana.perez@example.com" in encargo

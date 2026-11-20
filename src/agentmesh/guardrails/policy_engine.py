@@ -33,7 +33,7 @@ from pydantic import BaseModel, Field
 from agentmesh.approvals import apply_edits
 from agentmesh.guardrails.audit import AuditLog
 from agentmesh.guardrails.input_filter import wrap_external_content
-from agentmesh.guardrails.output_filter import redact
+from agentmesh.guardrails.output_filter import redact, truncate_without_splitting_pii
 
 logger = logging.getLogger(__name__)
 
@@ -599,11 +599,15 @@ def _truncate_result(result: Any, limit: int, tool: str) -> Any:
     ``extract_text`` puede devolver 10 MB y ese ``ToolMessage`` entra entero
     en el contexto del LLM. El aviso es explícito para que el modelo sepa
     que está viendo un fragmento y no invente sobre lo que falta.
+
+    El corte no parte un dato personal: el trozo de un IBAN o un email a
+    caballo del tope se quedaba en el ``ToolMessage``, lo leía el modelo y el
+    historial lo enseñaba, porque la redacción ya no lo reconoce.
     """
     if not isinstance(result, str) or len(result) <= limit:
         return result
     return (
-        result[:limit]
+        truncate_without_splitting_pii(result, limit)
         + f"\n\n[...truncado: '{tool}' devolvió {len(result)} caracteres y el límite "
         f"de la plataforma son {limit}. Pide el fragmento que necesites.]"
     )
