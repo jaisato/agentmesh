@@ -548,3 +548,73 @@ def test_audit_usa_la_clave_de_settings_y_tambien_desde_env_file(tmp_path, monke
         ver = client.get("/audit/verify", headers={"Authorization": "Bearer t"}).json()
     assert ver["valid"] is True
     assert ver["total_entries"] == 1
+
+
+class GrafoLento(FakeGraph):
+    """``ainvoke`` no termina solo: hay que cancelarlo con POST /cancel."""
+
+    def __init__(self, snap):
+        super().__init__(snap)
+        import threading
+
+        self.arrancado = threading.Event()
+
+    async def ainvoke(self, graph_input, config):
+        import asyncio
+
+        self.arrancado.set()
+        await asyncio.sleep(30)
+        return {"messages": [AIMessage(content="nunca")]}
+
+
+def _cancelar_a_mitad(snap, path, body):
+    """Lanza ``path`` en un hilo, lo cancela con /cancel y devuelve su respuesta."""
+    import threading
+
+    from agentmesh.api.registry import TaskRegistry
+
+    graph = GrafoLento(snap)
+    app = create_app(
+        graph_provider=_provider(graph),
+        registry=TaskRegistry(),
+        settings=Settings(approval_secret=SECRET),
+    )
+    respuesta = {}
+    with TestClient(app, raise_server_exceptions=False) as client:
+        hilo = threading.Thread(
+            target=lambda: respuesta.setdefault("r", client.post(path, json=body))
+        )
+        hilo.start()
+        assert graph.arrancado.wait(10), "el grafo no llegó a arrancar"
+        assert client.post("/sessions/t1/cancel").json()["cancelled"] is True
+        hilo.join(10)
+        assert not hilo.is_alive(), "la petición siguió colgada tras cancelar"
+        # La sesión queda libre para /resume.
+        assert client.get("/sessions/t1/history").status_code == 200
+    return respuesta["r"]
+
+
+def test_cancelar_una_aprobacion_en_curso_no_acaba_en_500():
+    """El CancelledError del /cancel salía del handler de /approve como un 500 vacío."""
+    r = _cancelar_a_mitad(
+        snapshot(interrupt=APPROVAL_INTERRUPT), "/sessions/t1/approve", {"approved": True}
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["cancelled"] is True and body["final"] == ""
+    assert body["pending_interrupt"] is None
+
+
+def test_cancelar_una_reanudacion_en_curso_no_acaba_en_500():
+    r = _cancelar_a_mitad(
+        snapshot(next_nodes=("supervisor",)), "/sessions/t1/resume", {}
+    )
+    assert r.status_code == 200
+    assert r.json()["cancelled"] is True
+
+
+def test_una_aprobacion_que_termina_no_aparece_como_cancelada():
+    with make_client(FakeGraph(snapshot(interrupt=APPROVAL_INTERRUPT))) as client:
+        body = client.post("/sessions/t1/approve", json={"approved": True}).json()
+    assert body["cancelled"] is False
+    assert body["final"] == "turno completado tras reanudar"

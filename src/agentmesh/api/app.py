@@ -165,10 +165,26 @@ def create_app(
             raise HTTPException(409, f"la sesión {thread_id} ya tiene una ejecución en curso")
 
     async def _ejecutar(thread_id: str, graph_input: Any) -> dict[str, Any]:
-        """Lanza el grafo registrando la task y devuelve texto final e interrupt."""
+        """Lanza el grafo registrando la task y devuelve texto final e interrupt.
+
+        ``POST /sessions/{id}/cancel`` cancela esta task: ``await task`` lanza
+        entonces ``CancelledError`` en el handler de ``/approve`` o ``/resume``,
+        que no es un ``Exception``, así que la petición acababa en un 500 vacío
+        (y una traza de «Exception in ASGI application»). Una cancelación
+        pedida por la API es una terminación normal, como el evento SSE
+        ``cancelled`` de ``/chat``: el estado queda en el último checkpoint y
+        ``/resume`` continúa desde ahí. Si a quien cancelan es al propio
+        handler (apagado del servidor), la cancelación se propaga.
+        """
         task = asyncio.create_task(graph_input[0].ainvoke(graph_input[1], _config_for(thread_id)))
         registry.register(thread_id, task)
-        result = await task
+        try:
+            result = await task
+        except asyncio.CancelledError:
+            actual = asyncio.current_task()
+            if actual is not None and actual.cancelling():
+                raise
+            return {"final": "", "pending_interrupt": None, "cancelled": True}
         interrupts = result.get("__interrupt__") or ()
         final = ""
         # Si el turno quedó PAUSADO, no hay respuesta final: rebuscar el
@@ -188,7 +204,7 @@ def create_app(
             valor = getattr(intr, "value", None)
             pendiente = valor if isinstance(valor, dict) else {"value": str(valor)}
             break
-        return {"final": final, "pending_interrupt": pendiente}
+        return {"final": final, "pending_interrupt": pendiente, "cancelled": False}
 
     # ------------------------------------------------------------------
     @app.get("/health")
