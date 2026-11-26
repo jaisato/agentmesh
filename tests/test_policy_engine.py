@@ -459,6 +459,32 @@ async def test_una_tool_que_revienta_no_tumba_el_turno(policies_path, audit):
     assert "error" in [e["decision"] for e in audit.entries()]
 
 
+async def test_la_auditoria_redacta_el_texto_de_una_excepcion(policies_path, audit):
+    """El detalle de una tool que revienta se guardaba recortado y SIN redactar.
+
+    Un SMTP que rechaza al destinatario cita su dirección en la excepción; la
+    auditoría promete no guardar PII en claro (SECURITY.md, LLM02).
+    """
+    engine = PolicyEngine.from_yaml(policies_path, audit=audit)
+
+    async def explota(lat: float = 0.0, lon: float = 0.0) -> str:
+        raise RuntimeError(
+            "rechazado: ana.perez@example.com, IBAN ES91 2100 0418 4502 0005 1332"
+        )
+
+    tool = StructuredTool.from_function(
+        coroutine=explota, name="get_weather_forecast", description="previsión"
+    )
+    [wrapped] = engine.wrap_tools("datos", [tool])
+    await wrapped.ainvoke({"lat": 39.4, "lon": -0.4})
+
+    [error] = [e for e in audit.entries() if e["decision"] == "error"]
+    detalle = str(error["detail"])
+    assert "ana.perez@example.com" not in detalle
+    assert "ES91 2100" not in detalle
+    assert "[EMAIL-REDACTADO]" in detalle and "RuntimeError" in detalle
+
+
 async def test_una_tool_colgada_se_corta_por_timeout(policies_path):
     import asyncio as _asyncio
 

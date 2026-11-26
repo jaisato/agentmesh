@@ -46,7 +46,7 @@ from agentmesh.graph.state import (
 from agentmesh.graph.synthesizer import synthesize
 from agentmesh.guardrails.audit import AuditLog
 from agentmesh.guardrails.input_filter import analyze
-from agentmesh.guardrails.output_filter import truncate_without_splitting_pii
+from agentmesh.guardrails.output_filter import redact, truncate_without_splitting_pii
 from agentmesh.guardrails.policy_engine import (
     PolicyEngine,
     ToolCallBudget,
@@ -311,8 +311,11 @@ async def build_graph(
             except Exception as exc:  # noqa: BLE001 — un agente caído no tumba el turno
                 logger.exception("El agente %s falló", name)
                 if audit is not None:
+                    # Redactar ANTES de recortar, como el resto de la auditoría:
+                    # la excepción puede citar datos del turno (un email, un IBAN).
+                    detalle = redact(f"{type(exc).__name__}: {exc}").text[:400]
                     audit.record(actor="graph", agent=name, tool="-", decision="error",
-                                 detail={"error": f"{type(exc).__name__}: {exc}"[:400]})
+                                 detail={"error": detalle})
                 return {
                     "messages": [AIMessage(content=(
                         f"El agente '{name}' no pudo completar su parte "
