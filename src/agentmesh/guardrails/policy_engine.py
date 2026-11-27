@@ -249,9 +249,11 @@ class PolicyEngine:
                     continue
                 for address in _addresses(value):
                     if not any(fnmatch.fnmatch(address, pat) for pat in patterns):
+                        # La dirección es PII como cualquier otra: a la
+                        # auditoría llega redactada, igual que los argumentos.
                         self._audit(agent, tool, "deny",
                                     {"motivo": "destinatario fuera de allowlist",
-                                     "campo": key, "destinatario": address})
+                                     "campo": key, "destinatario": _preview(address)})
                         raise PolicyViolation(
                             tool, f"destinatario '{address}' fuera de la allowlist"
                         )
@@ -496,8 +498,13 @@ class PolicyEngine:
                     cache[call_key] = fallo
                 return fallo
             except Exception as exc:  # noqa: BLE001 — se devuelve como observación
+                # El texto de la excepción es dato externo (un SMTP que rechaza
+                # «ana@…», un 4xx con la URL y su query): pasa por el mismo
+                # redactor que los argumentos y resultados de la auditoría.
+                # Recortarlo a ciegas a 400 caracteres sin redactar dejaba el
+                # dato en claro, o partido y ya irreconocible para el redactor.
                 self._audit(agent, tool.name, "error",
-                            {"error": f"{type(exc).__name__}: {exc}"[:400]})
+                            {"error": _preview(f"{type(exc).__name__}: {exc}")})
                 logger.warning("La tool %s falló: %s", tool.name, exc)
                 fallo = (
                     f"La tool '{tool.name}' falló ({type(exc).__name__}: {exc}). NO repitas "

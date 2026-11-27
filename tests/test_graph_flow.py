@@ -505,3 +505,42 @@ def test_el_encargo_a_un_agente_no_lleva_un_dato_partido():
     assert IBAN[:10] not in encargo
     # Lo que cabe entero llega al agente tal cual: lo que lee el modelo no se redacta.
     assert "ana.perez@example.com" in encargo
+
+
+class AgenteQueRevientaModel(GenericFakeChatModel):
+    """El LLM del agente falla con un mensaje que cita datos del turno."""
+
+    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
+        raise RuntimeError("el proveedor rechazó el prompt de ana.perez@example.com")
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+
+async def test_un_agente_que_revienta_queda_auditado_sin_pii(policies_path, audit):
+    """El fallo de un agente se auditaba con el texto de la excepción en claro."""
+    from agentmesh.guardrails.policy_engine import PolicyEngine
+
+    tools = {name: [] for name in ("datos", "documentos", "comunicaciones", "codigo")}
+    tools["comunicaciones"] = make_email_tools([])
+    graph = await build_graph(
+        settings=Settings(),
+        llm=AgenteQueRevientaModel(messages=iter([])),
+        tools_by_agent=tools,
+        policy=PolicyEngine.from_yaml(policies_path, audit=audit),
+        audit=audit,
+        checkpointer=InMemorySaver(),
+        use_llm_router=False,
+        use_llm_synth=False,
+    )
+    final = await graph.ainvoke(
+        {"messages": [("user", "Redacta un email al equipo y envíalo cuando lo apruebe")]},
+        {"configurable": {"thread_id": "t-agente-cae"}},
+    )
+    assert final["messages"][-1].type == "ai"  # el turno sigue pese al fallo
+
+    errores = [e for e in audit.entries() if e["decision"] == "error"]
+    assert errores, "el fallo del agente no quedó en la auditoría"
+    detalle = " ".join(str(e["detail"]) for e in errores)
+    assert "ana.perez@example.com" not in detalle
+    assert "[EMAIL-REDACTADO]" in detalle and "RuntimeError" in detalle
