@@ -189,6 +189,19 @@ def test_smuggling_de_destinatarios_por_coma(engine):
                               {"to": colado, "subject": "x", "body": "y"})
 
 
+def test_la_denegacion_de_un_destinatario_no_guarda_la_direccion(policies_path, audit):
+    """El deny por allowlist guardaba en la auditoría la dirección en claro (LLM02)."""
+    engine = PolicyEngine.from_yaml(policies_path, audit=audit)
+    with pytest.raises(PolicyViolation, match="allowlist"):
+        engine.check_call("comunicaciones", "send_email",
+                          {"to": "ana.perez@evil.tld", "subject": "x", "body": "y"})
+
+    [deny] = [e for e in audit.entries() if e["decision"] == "deny"]
+    detalle = str(deny["detail"])
+    assert "ana.perez@evil.tld" not in detalle
+    assert "[EMAIL-REDACTADO]" in detalle and "allowlist" in detalle
+
+
 def test_allowlist_destinatarios_acepta_lista(engine):
     engine.check_call("comunicaciones", "draft_email",
                       {"to": ["uno@example.com", "dos@example.com"],

@@ -249,9 +249,11 @@ class PolicyEngine:
                     continue
                 for address in _addresses(value):
                     if not any(fnmatch.fnmatch(address, pat) for pat in patterns):
+                        # La dirección es PII como cualquier otra: a la
+                        # auditoría llega redactada, igual que los argumentos.
                         self._audit(agent, tool, "deny",
                                     {"motivo": "destinatario fuera de allowlist",
-                                     "campo": key, "destinatario": address})
+                                     "campo": key, "destinatario": _preview(address)})
                         raise PolicyViolation(
                             tool, f"destinatario '{address}' fuera de la allowlist"
                         )
