@@ -202,6 +202,7 @@ def delete_repo(path: str) -> dict[str, Any]:
     if not root.is_dir():
         return {"error": f"no existe el directorio {root}"}
     shutil.rmtree(root, ignore_errors=True)
+    _ANALYSIS_CACHE.pop(str(root), None)
     return {"borrado": str(root)}
 
 
@@ -366,6 +367,21 @@ def run_static_analysis(path: str) -> dict[str, Any]:
 
 #: Último análisis por ruta: (huella del árbol, resultado).
 _ANALYSIS_CACHE: dict[str, tuple[tuple[int, float], dict[str, Any]]] = {}
+#: Análisis que se conservan. Cada clon tiene una ruta única y los clones se
+#: desalojan (``_evict_old_clones``) o se borran (``delete_repo``): sin tope ni
+#: purga, la caché retenía para siempre el informe de cada repo analizado y el
+#: proceso crecía hasta el ``mem_limit`` del contenedor.
+MAX_CACHED_ANALYSES = 8
+
+
+def _store_analysis(root: Path, huella: tuple[int, float], resultado: dict[str, Any]) -> None:
+    """Guarda un análisis purgando los de clones que ya no existen y los más viejos."""
+    for ruta in [r for r in _ANALYSIS_CACHE if not Path(r).is_dir()]:
+        del _ANALYSIS_CACHE[ruta]
+    _ANALYSIS_CACHE.pop(str(root), None)  # reinsertar = el más reciente
+    _ANALYSIS_CACHE[str(root)] = (huella, resultado)
+    while len(_ANALYSIS_CACHE) > MAX_CACHED_ANALYSES:
+        del _ANALYSIS_CACHE[next(iter(_ANALYSIS_CACHE))]
 
 
 def _tree_fingerprint(root: Path) -> tuple[int, float]:
@@ -387,7 +403,7 @@ def _cached_analysis(path: str) -> dict[str, Any]:
         return cacheado[1]
     resultado = run_static_analysis(path)
     if "error" not in resultado:
-        _ANALYSIS_CACHE[str(root)] = (huella, resultado)
+        _store_analysis(root, huella, resultado)
     return resultado
 
 
