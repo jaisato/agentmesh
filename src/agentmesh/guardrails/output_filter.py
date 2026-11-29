@@ -41,8 +41,17 @@ PII_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     ),
     (
         # Los móviles españoles empiezan por 6 o 7 desde 2019; los fijos, por 8 o 9.
+        # Las tres agrupaciones de uso corriente: «612 345 678», «612 34 56 78»
+        # (la habitual en móviles) y «91 123 45 67» (la de los fijos de prefijo
+        # provincial de dos cifras). Con solo la primera, las otras dos —las más
+        # frecuentes al escribir un teléfono a mano— salían en claro.
         "telefono",
-        re.compile(r"(?<!\d)(?:\+34[\s.-]?)?(?:[6789]\d{2})[\s.-]?\d{3}[\s.-]?\d{3}(?!\d)"),
+        re.compile(
+            r"(?<!\d)(?:\+34[\s.-]?)?[6789]"
+            r"(?:\d{2}[\s.-]?\d{3}[\s.-]?\d{3}"
+            r"|\d{2}[\s.-]?\d{2}[\s.-]?\d{2}[\s.-]?\d{2}"
+            r"|\d[\s.-]?\d{3}[\s.-]?\d{2}[\s.-]?\d{2})(?!\d)"
+        ),
         "[TELEFONO-REDACTADO]",
     ),
 ]
