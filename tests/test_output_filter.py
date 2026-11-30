@@ -70,6 +70,29 @@ def test_telefonos_en_las_agrupaciones_habituales_se_redactan(telefono):
 
 
 @pytest.mark.parametrize(
+    "telefono",
+    [
+        "0034612345678",  # prefijo 00 34 pegado: `(?<!\\d)` dejaba pasar el número entero
+        "0034 612 34 56 78",
+        "0034-91-123-45-67",
+        "34612345678",  # sin «+»: el formato de los enlaces wa.me
+        "612\u201134\u201156\u201178",  # guion de no separación: el que escriben los LLM
+        "612\u2013345\u2013678",  # raya corta
+        "+34\u201091\u2010123\u201045\u201067",
+        "612\u200934\u200956\u200978",  # espacio fino
+        "+34\u202f612\u202f345\u202f678",  # espacio fino de no separación
+        "612\u00a034\u00a056\u00a078",
+    ],
+)
+def test_telefonos_con_prefijo_0034_y_separadores_tipograficos_se_redactan(telefono):
+    """Vecinos de «612 34 56 78» que seguían en claro: el prefijo 0034 pegado
+    al número y los guiones tipográficos (U+2010 a U+2015 y U+2212)."""
+    result = redact(f"Llámame al {telefono}, gracias.")
+    assert result.text == "Llámame al [TELEFONO-REDACTADO], gracias."
+    assert result.found == {"telefono": 1}
+
+
+@pytest.mark.parametrize(
     "texto",
     [
         "El PVPC a las 08:00 fue de 95.10 EUR/MWh.",
@@ -123,6 +146,8 @@ PII_EJEMPLOS = {
     "telefono_prefijo": "+34 612 345 678",
     "telefono_parejas": "612 34 56 78",
     "telefono_fijo": "+34 91 123 45 67",
+    "telefono_0034": "0034612345678",
+    "telefono_guion_tipografico": "612\u201134\u201156\u201178",
 }
 
 FRASES = [
