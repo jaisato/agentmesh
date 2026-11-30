@@ -153,6 +153,27 @@ async def test_precios_luz_de_manana_se_piden_tras_la_publicacion(monkeypatch):
 
 
 @respx.mock
+async def test_precios_luz_de_manana_si_ree_se_retrasa_siguen_sin_publicar(monkeypatch):
+    """Pasadas las 20:30, si REE aún no ha publicado responde 502 al día pedido.
+
+    Eso no es «API no disponible»: es el mismo «aún no están publicados» de
+    antes, con la sugerencia de usar los precios de hoy.
+    """
+    server = _server(monkeypatch)
+    _congelar_reloj(monkeypatch, server, "2026-08-01T21:00:00+02:00")
+    respx.get(server.REE_PRICES).mock(return_value=httpx.Response(502, json={
+        "errors": [{"status": "502", "description": "No hay datos para los filtros."}],
+    }))
+    result = await server.get_electricity_prices("2026-08-02")
+    assert "aún no están publicados" in result["error"]
+    assert result["reintentar"] is False
+    assert "2026-08-01" in result["sugerencia"]
+    # El mismo 502 para hoy sí es un fallo de la API.
+    result = await server.get_electricity_prices("2026-08-01")
+    assert "no disponible" in result["error"]
+
+
+@respx.mock
 async def test_precios_luz_hoy_es_el_dia_de_madrid_no_el_de_utc(monkeypatch):
     """A las 00:30 en Madrid aún es el día anterior en UTC (reloj del contenedor).
 

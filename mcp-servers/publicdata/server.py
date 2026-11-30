@@ -199,18 +199,19 @@ async def get_electricity_prices(date: str = "") -> dict[str, Any]:
     # futura negaba por la tarde unos precios que REE ya tiene (justo los que
     # pide la demo: «el precio de la luz de mañana por la mañana»).
     manana_publicado = ahora.time() >= PVPC_MANANA_DESDE
+    sin_publicar = {
+        "error": (
+            f"Los precios de {day.isoformat()} aún no están publicados: REE publica "
+            "los del día siguiente a partir de las ~20:15 CET."
+        ),
+        "reintentar": False,
+        "sugerencia": (
+            f"NO repitas esta llamada. Usa get_electricity_prices('{hoy.isoformat()}') "
+            "para los precios de hoy como referencia y dilo explícitamente al usuario."
+        ),
+    }
     if day > hoy + timedelta(days=1) or (day > hoy and not manana_publicado):
-        return {
-            "error": (
-                f"Los precios de {day.isoformat()} aún no están publicados: REE publica "
-                "los del día siguiente a partir de las ~20:15 CET."
-            ),
-            "reintentar": False,
-            "sugerencia": (
-                f"NO repitas esta llamada. Usa get_electricity_prices('{hoy.isoformat()}') "
-                "para los precios de hoy como referencia y dilo explícitamente al usuario."
-            ),
-        }
+        return sin_publicar
 
     params = {
         "start_date": f"{day.isoformat()}T00:00",
@@ -220,6 +221,10 @@ async def get_electricity_prices(date: str = "") -> dict[str, Any]:
     try:
         data = await _get_json(REE_PRICES, params)
     except httpx.HTTPError as exc:
+        # REE responde 502 a un día que aún no tiene: si se retrasa más allá de
+        # PVPC_MANANA_DESDE, mañana sigue sin publicar (no es una caída de la API).
+        if day > hoy and isinstance(exc, httpx.HTTPStatusError):
+            return sin_publicar
         return {"error": f"API de REE no disponible: {exc}", "reintentar": False}
 
     try:
