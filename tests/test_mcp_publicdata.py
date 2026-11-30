@@ -106,14 +106,90 @@ async def test_precios_luz_de_manana_explica_que_aun_no_estan(monkeypatch):
     Pedir "mañana" devolvía un críptico "formato inesperado" y el agente se
     quedaba reintentando en bucle. Ahora se corta antes de salir a la red.
     """
-    from datetime import date, timedelta
-
     server = _server(monkeypatch)
-    manana = (date.today() + timedelta(days=1)).isoformat()
-    result = await server.get_electricity_prices(manana)
+    # Por la mañana (Madrid): los de mañana todavía no existen.
+    _congelar_reloj(monkeypatch, server, "2026-08-01T10:00:00+02:00")
+    result = await server.get_electricity_prices("2026-08-02")
     assert "aún no están publicados" in result["error"]
     assert result["reintentar"] is False
-    assert date.today().isoformat() in result["sugerencia"]
+    assert "2026-08-01" in result["sugerencia"]
+
+
+def _congelar_reloj(monkeypatch, server, iso: str) -> None:
+    from datetime import datetime
+
+    ahora = datetime.fromisoformat(iso).astimezone(server.ZONA_PVPC)
+    monkeypatch.setattr(server, "_ahora_pvpc", lambda: ahora)
+
+
+def _serie_pvpc(dia: str) -> dict:
+    return {"included": [
+        {"attributes": {"title": "PVPC (€/MWh)", "values": [
+            {"datetime": f"{dia}T08:00:00+02:00", "value": 61.5},
+            {"datetime": f"{dia}T14:00:00+02:00", "value": 12.0},
+        ]}},
+    ]}
+
+
+@respx.mock
+async def test_precios_luz_de_manana_se_piden_tras_la_publicacion(monkeypatch):
+    """REE publica los de mañana hacia las 20:15: por la tarde ya se pueden pedir.
+
+    Cortar cualquier fecha futura negaba unos precios que ya existen, justo
+    los que pide la demo («el precio de la luz de mañana por la mañana»).
+    """
+    server = _server(monkeypatch)
+    _congelar_reloj(monkeypatch, server, "2026-08-01T21:00:00+02:00")
+    ruta = respx.get(server.REE_PRICES).mock(
+        return_value=httpx.Response(200, json=_serie_pvpc("2026-08-02"))
+    )
+    result = await server.get_electricity_prices("2026-08-02")
+    assert ruta.called
+    assert result["date"] == "2026-08-02"
+    assert result["hora_mas_barata"]["hora"] == "14:00"
+    # Pasado mañana sigue sin existir, por tarde que sea.
+    result = await server.get_electricity_prices("2026-08-03")
+    assert "aún no están publicados" in result["error"]
+
+
+@respx.mock
+async def test_precios_luz_de_manana_si_ree_se_retrasa_siguen_sin_publicar(monkeypatch):
+    """Pasadas las 20:30, si REE aún no ha publicado responde 502 al día pedido.
+
+    Eso no es «API no disponible»: es el mismo «aún no están publicados» de
+    antes, con la sugerencia de usar los precios de hoy.
+    """
+    server = _server(monkeypatch)
+    _congelar_reloj(monkeypatch, server, "2026-08-01T21:00:00+02:00")
+    respx.get(server.REE_PRICES).mock(return_value=httpx.Response(502, json={
+        "errors": [{"status": "502", "description": "No hay datos para los filtros."}],
+    }))
+    result = await server.get_electricity_prices("2026-08-02")
+    assert "aún no están publicados" in result["error"]
+    assert result["reintentar"] is False
+    assert "2026-08-01" in result["sugerencia"]
+    # El mismo 502 para hoy sí es un fallo de la API.
+    result = await server.get_electricity_prices("2026-08-01")
+    assert "no disponible" in result["error"]
+
+
+@respx.mock
+async def test_precios_luz_hoy_es_el_dia_de_madrid_no_el_de_utc(monkeypatch):
+    """A las 00:30 en Madrid aún es el día anterior en UTC (reloj del contenedor).
+
+    Con ``date.today()`` en UTC, pedir los precios del día en curso se
+    rechazaba como fecha futura durante la primera o las dos primeras horas.
+    """
+    server = _server(monkeypatch)
+    _congelar_reloj(monkeypatch, server, "2026-07-31T22:30:00+00:00")  # 00:30 en Madrid
+    respx.get(server.REE_PRICES).mock(
+        return_value=httpx.Response(200, json=_serie_pvpc("2026-08-01"))
+    )
+    result = await server.get_electricity_prices("2026-08-01")
+    assert result["date"] == "2026-08-01"
+    # Sin fecha, «hoy» también es el de Madrid.
+    result = await server.get_electricity_prices()
+    assert result["date"] == "2026-08-01"
 
 
 async def test_precios_luz_fecha_invalida(monkeypatch):

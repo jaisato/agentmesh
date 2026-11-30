@@ -19,7 +19,10 @@ import json
 import os
 import re
 from datetime import date as date_cls
+from datetime import datetime, timedelta, timezone
+from datetime import time as time_cls
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -73,6 +76,22 @@ async def _get_json(url: str, params: dict[str, Any]) -> Any:
 
 # Códigos de área de AEMET: 'esp' o el código numérico de la provincia.
 AEMET_AREA = re.compile(r"[A-Za-z]{2,4}|\d{2}")
+
+try:
+    #: El PVPC es un precio de la península: «hoy» y «mañana» son los de Madrid,
+    #: no los del reloj del contenedor (UTC).
+    ZONA_PVPC: Any = ZoneInfo("Europe/Madrid")
+except ZoneInfoNotFoundError:  # pragma: no cover — imagen sin base de zonas
+    ZONA_PVPC = timezone(timedelta(hours=1))
+
+#: Hora (de Madrid) desde la que se piden ya los precios de mañana. REE los
+#: publica hacia las 20:15; el margen evita pedirlos justo antes.
+PVPC_MANANA_DESDE = time_cls(20, 30)
+
+
+def _ahora_pvpc() -> datetime:
+    """Fecha y hora actuales en la zona del PVPC (punto de inyección de los tests)."""
+    return datetime.now(ZONA_PVPC)
 
 mcp = FastMCP(
     "publicdata",
@@ -163,28 +182,36 @@ async def get_electricity_prices(date: str = "") -> dict[str, Any]:
     ``date`` en formato ISO (YYYY-MM-DD); vacío = hoy. API pública de
     Red Eléctrica, sin token.
     """
+    # «Hoy» es el de Madrid: con el reloj UTC del contenedor, entre la
+    # medianoche peninsular y la de UTC el día en curso pasaba por futuro.
+    ahora = _ahora_pvpc()
+    hoy = ahora.date()
     try:
-        day = date_cls.fromisoformat(date) if date else date_cls.today()
+        day = date_cls.fromisoformat(date) if date else hoy
     except ValueError:
         return {"error": f"fecha inválida: '{date}' (usa YYYY-MM-DD)", "reintentar": False}
 
     # REE publica el PVPC del día siguiente sobre las 20:15 CET. Pedir una
-    # fecha futura devolvía un críptico "formato inesperado" y el agente se
-    # quedaba reintentando hasta agotar el presupuesto del turno, sin llegar
+    # fecha sin publicar devolvía un críptico "formato inesperado" y el agente
+    # se quedaba reintentando hasta agotar el presupuesto del turno, sin llegar
     # nunca a redactar el email. Se corta aquí, con una alternativa concreta.
-    hoy = date_cls.today()
-    if day > hoy:
-        return {
-            "error": (
-                f"Los precios de {day.isoformat()} aún no están publicados: REE publica "
-                "los del día siguiente a partir de las ~20:15 CET."
-            ),
-            "reintentar": False,
-            "sugerencia": (
-                f"NO repitas esta llamada. Usa get_electricity_prices('{hoy.isoformat()}') "
-                "para los precios de hoy como referencia y dilo explícitamente al usuario."
-            ),
-        }
+    # Mañana sí se pide a partir de la publicación: cortar cualquier fecha
+    # futura negaba por la tarde unos precios que REE ya tiene (justo los que
+    # pide la demo: «el precio de la luz de mañana por la mañana»).
+    manana_publicado = ahora.time() >= PVPC_MANANA_DESDE
+    sin_publicar = {
+        "error": (
+            f"Los precios de {day.isoformat()} aún no están publicados: REE publica "
+            "los del día siguiente a partir de las ~20:15 CET."
+        ),
+        "reintentar": False,
+        "sugerencia": (
+            f"NO repitas esta llamada. Usa get_electricity_prices('{hoy.isoformat()}') "
+            "para los precios de hoy como referencia y dilo explícitamente al usuario."
+        ),
+    }
+    if day > hoy + timedelta(days=1) or (day > hoy and not manana_publicado):
+        return sin_publicar
 
     params = {
         "start_date": f"{day.isoformat()}T00:00",
@@ -194,6 +221,10 @@ async def get_electricity_prices(date: str = "") -> dict[str, Any]:
     try:
         data = await _get_json(REE_PRICES, params)
     except httpx.HTTPError as exc:
+        # REE responde 502 a un día que aún no tiene: si se retrasa más allá de
+        # PVPC_MANANA_DESDE, mañana sigue sin publicar (no es una caída de la API).
+        if day > hoy and isinstance(exc, httpx.HTTPStatusError):
+            return sin_publicar
         return {"error": f"API de REE no disponible: {exc}", "reintentar": False}
 
     try:

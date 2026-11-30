@@ -45,6 +45,66 @@ def test_movil_que_empieza_por_7_se_redacta():
     assert "[TELEFONO-REDACTADO]" in result.text
 
 
+@pytest.mark.parametrize(
+    "telefono",
+    [
+        "612 34 56 78",  # móvil en parejas: la forma más habitual de escribirlo
+        "612-34-56-78",
+        "+34 612 34 56 78",
+        "91 123 45 67",  # fijo con prefijo provincial de dos cifras
+        "91.123.45.67",
+        "+34 91 123 45 67",
+        "912 34 56 78",  # fijo con prefijo de tres cifras, en parejas
+    ],
+)
+def test_telefonos_en_las_agrupaciones_habituales_se_redactan(telefono):
+    """El patrón solo admitía 3-3-3 («612 345 678»).
+
+    «612 34 56 78» y «91 123 45 67», las agrupaciones con las que se escribe
+    casi siempre un teléfono en España, llegaban en claro al chat, a los
+    eventos SSE, al historial y a la auditoría.
+    """
+    result = redact(f"Llámame al {telefono}, gracias.")
+    assert result.text == "Llámame al [TELEFONO-REDACTADO], gracias."
+    assert result.found == {"telefono": 1}
+
+
+@pytest.mark.parametrize(
+    "telefono",
+    [
+        "0034612345678",  # prefijo 00 34 pegado: `(?<!\\d)` dejaba pasar el número entero
+        "0034 612 34 56 78",
+        "0034-91-123-45-67",
+        "34612345678",  # sin «+»: el formato de los enlaces wa.me
+        "612\u201134\u201156\u201178",  # guion de no separación: el que escriben los LLM
+        "612\u2013345\u2013678",  # raya corta
+        "+34\u201091\u2010123\u201045\u201067",
+        "612\u200934\u200956\u200978",  # espacio fino
+        "+34\u202f612\u202f345\u202f678",  # espacio fino de no separación
+        "612\u00a034\u00a056\u00a078",
+    ],
+)
+def test_telefonos_con_prefijo_0034_y_separadores_tipograficos_se_redactan(telefono):
+    """Vecinos de «612 34 56 78» que seguían en claro: el prefijo 0034 pegado
+    al número y los guiones tipográficos (U+2010 a U+2015 y U+2212)."""
+    result = redact(f"Llámame al {telefono}, gracias.")
+    assert result.text == "Llámame al [TELEFONO-REDACTADO], gracias."
+    assert result.found == {"telefono": 1}
+
+
+@pytest.mark.parametrize(
+    "texto",
+    [
+        "El PVPC a las 08:00 fue de 95.10 EUR/MWh.",
+        "Coordenadas 39.47, -0.38 y fecha 2026-11-29.",
+        "Lote 6123 45 67 y serie 1612 34 56 78.",  # grupos que no son de teléfono
+        "Hubo 7 123 45 67 visitas.",  # primer grupo de una cifra
+    ],
+)
+def test_numeros_que_no_son_telefonos_no_se_redactan(texto):
+    assert redact(texto).text == texto
+
+
 def test_redact_no_es_cuadratico():
     """El patrón de email era O(n²): 80 KB de texto adversarial = ~11 s.
 
@@ -84,6 +144,10 @@ PII_EJEMPLOS = {
     "nie": "X1234567L",
     "telefono": "612 345 678",
     "telefono_prefijo": "+34 612 345 678",
+    "telefono_parejas": "612 34 56 78",
+    "telefono_fijo": "+34 91 123 45 67",
+    "telefono_0034": "0034612345678",
+    "telefono_guion_tipografico": "612\u201134\u201156\u201178",
 }
 
 FRASES = [
@@ -209,7 +273,7 @@ def test_constantes_de_retencion_cubren_los_patrones():
     assert redact(f"x {email_maximo} y").text == "x [EMAIL-REDACTADO] y"
     # Los patrones que admiten espacios caben, con margen, en SOFT_HOLDBACK.
     con_espacios = ["ES91 2100 0418 4502 0005 1332", "12345678 - Z", "X - 1234567 - L",
-                    "+34 612 345 678"]
+                    "+34 612 345 678", "+34 612 34 56 78", "+34 91 123 45 67"]
     for dato in con_espacios:
         assert redact(f"x {dato} y").found, dato
         assert len(dato) < SOFT_HOLDBACK, dato

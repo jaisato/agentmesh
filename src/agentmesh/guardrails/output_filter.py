@@ -12,6 +12,13 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, field
 
+#: Guiones tipográficos (U+2010 a U+2015 y el signo menos U+2212). Los LLM escriben
+#: los teléfonos con el de no separación («612‑34‑56‑78»), que no es el «-» ASCII.
+_GUIONES = r"\u2010-\u2015\u2212"
+#: Separador opcional entre los grupos de un teléfono. `\s` ya incluye los espacios
+#: finos y de no separación.
+_TEL_SEP = rf"[\s.\-{_GUIONES}]?"
+
 # Patrones de PII habituales en España. El orden importa: IBAN antes que
 # teléfono para no partir los dígitos.
 PII_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
@@ -41,8 +48,20 @@ PII_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
     ),
     (
         # Los móviles españoles empiezan por 6 o 7 desde 2019; los fijos, por 8 o 9.
+        # Las tres agrupaciones de uso corriente: «612 345 678», «612 34 56 78»
+        # (la habitual en móviles) y «91 123 45 67» (la de los fijos de prefijo
+        # provincial de dos cifras). Con solo la primera, las otras dos —las más
+        # frecuentes al escribir un teléfono a mano— salían en claro.
+        # El prefijo puede ir como «+34», «0034» o «34» (enlaces wa.me), también
+        # pegado al número: sin él en el patrón, `(?<!\d)` dejaba «0034612345678»
+        # entero en claro.
         "telefono",
-        re.compile(r"(?<!\d)(?:\+34[\s.-]?)?(?:[6789]\d{2})[\s.-]?\d{3}[\s.-]?\d{3}(?!\d)"),
+        re.compile(
+            rf"(?<!\d)(?:(?:\+|00)?34{_TEL_SEP})?[6789]"
+            rf"(?:\d{{2}}{_TEL_SEP}\d{{3}}{_TEL_SEP}\d{{3}}"
+            rf"|\d{{2}}{_TEL_SEP}\d{{2}}{_TEL_SEP}\d{{2}}{_TEL_SEP}\d{{2}}"
+            rf"|\d{_TEL_SEP}\d{{3}}{_TEL_SEP}\d{{2}}{_TEL_SEP}\d{{2}})(?!\d)"
+        ),
         "[TELEFONO-REDACTADO]",
     ),
 ]
@@ -233,9 +252,11 @@ MAX_PENDING_PROSE = SOFT_HOLDBACK + 2 * 32
 MAX_PENDING_WORST = 2 * MAX_PII_LEN
 
 # Carácter que ningún patrón puede contener (alfabeto conjunto de las
-# regex: \w, \s, punto, más, guion y arroba), o espacio que no va tras un
-# carácter de palabra ni un guion. Su final es siempre un corte limpio.
-_HARD_BOUNDARY = re.compile(r"[^\w\s.+@-]|(?<![\w-])\s")
+# regex: \w, \s, punto, más, guion —también los tipográficos del teléfono— y
+# arroba), o espacio que no va tras un carácter de palabra ni un guion ASCII
+# (tras uno tipográfico sí es frontera: el teléfono solo admite un separador
+# entre grupos). Su final es siempre un corte limpio.
+_HARD_BOUNDARY = re.compile(rf"[^\w\s.+@\-{_GUIONES}]|(?<![\w-])\s")
 _WHITESPACE = re.compile(r"\s")
 
 

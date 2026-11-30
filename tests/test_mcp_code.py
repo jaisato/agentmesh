@@ -147,3 +147,54 @@ def test_delete_repo_no_borra_el_workdir_ni_nada_que_no_sea_un_clon(tmp_path, mo
     assert not clon.exists()
     # Y uno inexistente con el nombre correcto se informa, no se inventa.
     assert "no existe" in server.delete_repo(str(tmp_path / "repo-fantasma"))["error"]
+
+
+def test_la_cache_de_analisis_no_crece_sin_limite(tmp_path, monkeypatch):
+    """Cada clon tiene ruta única y la caché de `propose_fixes` no purgaba nada.
+
+    Los clones se desalojan o se borran, pero su análisis seguía en memoria:
+    el proceso crecía con cada repo analizado hasta el `mem_limit`.
+    """
+    server = _server(tmp_path, monkeypatch)
+    rutas = []
+    for i in range(server.MAX_CACHED_ANALYSES + 4):
+        repo = tmp_path / f"repo-{i:02d}"
+        repo.mkdir()
+        (repo / "a.py").write_text("# TODO: algo\n", encoding="utf-8")
+        server.propose_fixes(str(repo))
+        rutas.append(str(repo.resolve()))
+    assert len(server._ANALYSIS_CACHE) == server.MAX_CACHED_ANALYSES
+    # Se conservan los más recientes.
+    assert list(server._ANALYSIS_CACHE) == rutas[-server.MAX_CACHED_ANALYSES:]
+
+    # Un clon borrado sale de la caché al momento...
+    assert "borrado" in server.delete_repo(rutas[-1])
+    assert rutas[-1] not in server._ANALYSIS_CACHE
+    # ...y uno desaparecido por otra vía (desalojo), en el siguiente análisis.
+    import shutil
+
+    shutil.rmtree(rutas[-2])
+    nuevo = tmp_path / "repo-nuevo"
+    nuevo.mkdir()
+    (nuevo / "b.py").write_text("x = 1\n", encoding="utf-8")
+    server.propose_fixes(str(nuevo))
+    assert rutas[-2] not in server._ANALYSIS_CACHE
+    assert str(nuevo.resolve()) in server._ANALYSIS_CACHE
+
+
+def test_la_cache_de_analisis_sigue_reutilizando_un_repo_sin_cambios(tmp_path, monkeypatch):
+    server = _server(tmp_path, monkeypatch)
+    repo = tmp_path / "repo-z"
+    repo.mkdir()
+    (repo / "s.py").write_text("# TODO: algo\n", encoding="utf-8")
+    llamadas = []
+    original = server.run_static_analysis
+
+    def contar(path):
+        llamadas.append(path)
+        return original(path)
+
+    monkeypatch.setattr(server, "run_static_analysis", contar)
+    server.propose_fixes(str(repo))
+    server.propose_fixes(str(repo))
+    assert len(llamadas) == 1
