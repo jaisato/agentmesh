@@ -31,7 +31,15 @@ jobs:
   tag:
     name: Etiqueta a desplegar
     runs-on: ubuntu-latest
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    # Tras docker.yml solo si publicó las imágenes y si esa ejecución viene de un push a este
+    # repositorio: `workflow_run` también se dispara cuando un workflow llamado `docker` termina
+    # en una PR desde un fork (con el código del fork y con los secretos de aquí), y en un
+    # repositorio público cualquiera podría provocar un despliegue. A mano, siempre.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository)
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
     steps:
